@@ -6,6 +6,7 @@ import os
 import sys
 
 os.environ["APP_API_KEY"] = "test-api-key"
+os.environ["VECTOR_BACKEND"] = "chroma"
 os.environ["OPENROUTER_API_KEY"] = "test-openrouter-key"
 os.environ["OPENROUTER_CHAT_MODEL"] = "deepseek/deepseek-chat"
 os.environ["OPENROUTER_EMBEDDING_MODEL"] = "baai/bge-m3"
@@ -48,8 +49,8 @@ def mock_chroma(mocker):
     mock_doc_comp = MagicMock()
     mock_sem_comp = MagicMock()
     
-    mocker.patch("app.services.vector.document_collection", mock_doc_comp)
-    mocker.patch("app.services.vector.semantic_cache_collection", mock_sem_comp)
+    mocker.patch("app.services.chroma_vector.document_collection", mock_doc_comp)
+    mocker.patch("app.services.chroma_vector.semantic_cache_collection", mock_sem_comp)
     
     return {
         "client": mock_chroma_client,

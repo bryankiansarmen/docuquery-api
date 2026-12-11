@@ -1,5 +1,28 @@
 # DocuQuery API
 
+## Pinecone migration
+
+Both processes default to `VECTOR_BACKEND=chroma`. The alternate backend uses Pinecone's Documents REST API version `2026-07` with the existing HTTPX dependency. It requires a managed document index with exactly two ranking fields. Configure `embedding` as a 1,024-dimensional cosine dense vector and `sparse_embedding` as a sparse vector. New writes and queries continue to use OpenRouter BGE-M3 and Chroma-hosted SPLADE. The migration command below only copies stored vectors.
+
+Run from the API directory with the existing virtual environment. Use an approved source maintenance window or consistent snapshot for the final copy. Pause ingestion and semantic-cache writers and keep the target dedicated to this run. A preliminary dry-run is also useful for sizing. Review any rejected collection or record before proceeding.
+
+```powershell
+$snapshot = Join-Path $env:TEMP "docuquery-pinecone-v1.sqlite"
+$baseline = Join-Path $env:TEMP "handbook-baseline.json"
+.\.venv\Scripts\python.exe migrate_vectors.py --dry-run --snapshot $snapshot
+```
+
+The SQLite file contains private text, metadata and vectors. Keep it outside Git in a private directory. Retrying the same command resumes completed collections. A changed source manifest requires a fresh filename. Review record counts, bytes, schema compatibility, region and cost before provisioning. If stored SPLADE coordinates cannot be exported, the tool stops.
+
+After approval, configure `PINECONE_API_KEY`, `PINECONE_INDEX_NAME` and `PINECONE_INDEX_HOST` via environment. Inspect the explicitly chosen project and region. The CLI checks host, schema and initial emptiness and never creates an index.
+
+```powershell
+.\.venv\Scripts\python.exe migrate_vectors.py --copy --snapshot $snapshot
+.\.venv\Scripts\python.exe migrate_vectors.py --verify --snapshot $snapshot --baseline $baseline
+```
+
+Copy checkpoints follow acknowledged upserts. Verification polls for visibility, compares every stored record, replays filters and checks the handbook result, cache behavior and latency. It reports gate failures with a nonzero exit. Keep the full verification output private. Use the same host/network used for the Chroma baseline. Only after acceptance, switch **both** API and worker to `VECTOR_BACKEND=pinecone` while writes are held. Restore the previous configuration to roll back the read-only pilot. After new writes, the old snapshot alone cannot serve the new data. Agree on the recovery window before enabling them.
+
 A lightweight FastAPI application that allows users to upload PDF documents and ask questions about their content using OpenRouter-hosted LLMs, with hybrid search, persistent vector storage, and caching.
 
 ## Features

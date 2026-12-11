@@ -29,14 +29,14 @@ def test_store_document_chunks_uses_file_name_as_id(mock_chroma):
     assert kwargs["ids"] == ["test.pdf-0"]
 
 def test_store_document_chunks_no_client(mocker):
-    mocker.patch("app.services.vector.document_collection", None)
+    mocker.patch("app.services.chroma_vector.document_collection", None)
 
     chunks = [{"index": 0, "text": "test chunk 1"}]
     store_document_chunks(chunks, "test.pdf")  # Should return without error
 
 def test_store_document_chunks_tenant_shard(mocker):
     mock_tenant_col = MagicMock()
-    mocker.patch("app.services.vector.get_document_collection", return_value=mock_tenant_col)
+    mocker.patch("app.services.chroma_vector.get_document_collection", return_value=mock_tenant_col)
 
     store_document_chunks([{"index": 0, "text": "chunk"}], "test.pdf", "doc", "org-1")
 
@@ -79,7 +79,7 @@ def test_search_document_chunks_tenant_shard(mocker):
     mock_tenant_col.search.return_value.rows.return_value = [
         [{"document": "Tenant result", "score": 0.1}]
     ]
-    mocker.patch("app.services.vector.get_document_collection", return_value=mock_tenant_col)
+    mocker.patch("app.services.chroma_vector.get_document_collection", return_value=mock_tenant_col)
 
     results = search_document_chunks("question", tenant_id="org-1")
 
@@ -87,7 +87,7 @@ def test_search_document_chunks_tenant_shard(mocker):
     mock_tenant_col.search.assert_called_once()
 
 def test_search_document_chunks_no_client(mocker):
-    mocker.patch("app.services.vector.document_collection", None)
+    mocker.patch("app.services.chroma_vector.document_collection", None)
 
     results = search_document_chunks("question")
 
@@ -119,7 +119,7 @@ def test_get_semantic_question_cache_no_rows(mock_chroma):
     assert get_semantic_question_cache("question", "test.pdf") is None
 
 def test_get_semantic_question_cache_no_client(mocker):
-    mocker.patch("app.services.vector.semantic_cache_collection", None)
+    mocker.patch("app.services.chroma_vector.semantic_cache_collection", None)
 
     assert get_semantic_question_cache("question", "test.pdf") is None
 
@@ -129,6 +129,6 @@ def test_save_semantic_question_cache(mock_chroma):
     mock_chroma["semantic"].upsert.assert_called_once()
 
 def test_save_semantic_question_cache_no_client(mocker):
-    mocker.patch("app.services.vector.semantic_cache_collection", None)
+    mocker.patch("app.services.chroma_vector.semantic_cache_collection", None)
 
     save_semantic_question_cache("q", "a", "file.pdf")  # Should not raise
