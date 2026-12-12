@@ -80,7 +80,8 @@ def reclaim_pending():
         pending = redis_client.xpending_range(
             STREAM_KEY, CONSUMER_GROUP, min="-", max="+", count=100
         )
-        pending_ids = [entry["id"] for entry in pending]
+        # redis-py exposes the pending entry id as ``message_id``.
+        pending_ids = [entry["message_id"] for entry in pending]
         if not pending_ids:
             return
         claimed = redis_client.xclaim(
@@ -96,6 +97,10 @@ def reclaim_pending():
 
 
 def run_worker(stop_event: threading.Event = None):
+    if redis_client is None:
+        logger.error("Worker not started: Redis client is not initialized")
+        return
+
     logger.info("Worker started, waiting for jobs...")
     create_consumer_group()
     reclaim_pending()
@@ -125,6 +130,24 @@ def run_worker(stop_event: threading.Event = None):
             except Exception as e:
                 logger.error(f"Worker error: {e}")
                 time.sleep(2)
+
+
+def start_worker_thread() -> threading.Thread:
+    """Run the upload worker on a daemon thread.
+
+    Used on single-service (free-tier) deployments where there is no separate
+    Render background worker. Only enable this when no dedicated worker runs.
+    """
+    def _run():
+        try:
+            run_worker()
+        except Exception:
+            logger.exception("In-process upload worker stopped unexpectedly")
+
+    thread = threading.Thread(target=_run, name="upload-worker", daemon=True)
+    thread.start()
+    logger.info("In-process upload worker started (WORKER_IN_PROCESS=true)")
+    return thread
 
 
 if __name__ == "__main__":

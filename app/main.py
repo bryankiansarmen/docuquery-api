@@ -11,6 +11,9 @@ from app.services.stream import create_consumer_group
 load_dotenv()
 
 CHAT_HISTORY_TTL_DAYS = int(os.getenv("CHAT_HISTORY_TTL_DAYS", "90"))
+WORKER_IN_PROCESS = os.getenv("WORKER_IN_PROCESS", "false").strip().lower() in {
+    "1", "true", "yes", "on",
+}
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -46,6 +49,12 @@ async def lifespan(app: FastAPI):
 
     except Exception as e:
         logger.error(f"Startup tasks failed: {e}")
+
+    # Free-tier deployments have no separate background worker, so the web
+    # service hosts it. Leave this off when a dedicated worker runs.
+    if WORKER_IN_PROCESS:
+        from app.worker import start_worker_thread
+        start_worker_thread()
 
     yield
     logger.info("Application cleanup complete")

@@ -21,7 +21,9 @@ try:
         db=0,
         decode_responses=True,
         socket_connect_timeout=5,
-        socket_timeout=5,
+        # Must stay above the worker's 5s blocking XREADGROUP; an equal timeout
+        # turns idle reads into TimeoutError instead of an empty result.
+        socket_timeout=15,
         health_check_interval=30,
     )
     redis_client.ping()

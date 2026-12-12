@@ -118,7 +118,8 @@ Rate limits are enforced per `X-API-Key` (falling back to client IP) with a fixe
 | `REDIS_PORT`          | No       | Port for Redis service (default: `6379`)                                    |
 | `RATE_LIMIT_ENABLED`   | No       | Per-key rate limiting (default: `true`)                                     |
 | `WORKER_MAX_ATTEMPTS` | No       | Worker retries per job before marking it failed (default: `3`)              |
-| `WORKER_CONCURRENCY`  | No       | Worker concurrency (default: `2`)                                           |
+| `WORKER_CONCURRENCY`  | No       | Worker concurrency (default: `2`; use `1` on a 512 MB free instance)        |
+| `WORKER_IN_PROCESS`   | No       | Run the worker inside the API process (default: `false`). Use this on free-tier hosts with no background worker |
 | `CHROMA_HOST`         | No       | Chroma Cloud hostname (default: `api.trychroma.com`)                        |
 | `CHROMA_PORT`         | No       | Chroma Cloud port (default: `443`)                                          |
 | `CHROMA_API_KEY`      | **Yes**  | API key for your Chroma Cloud tenant                                        |
@@ -146,9 +147,14 @@ Coverage threshold is enforced at 80% minimum via `pytest.ini`.
 
 ## Deployment
 
-Deployed to [Render](https://render.com/) using a Dockerfile-based **Web Service** for the FastAPI app and a **Background Worker** service running `python -m app.worker`.
+Deployed to [Render](https://render.com/) using a Dockerfile-based **Web Service** for the FastAPI app.
 
-The `Dockerfile` exposes the app on port `8000`; set `PORT` and the environment variables in the Render dashboard.
+Two worker layouts are supported:
+
+- **Separate worker (paid Render plan):** create a **Background Worker** service with the same repo, branch and environment, and set its start command to `python -m app.worker`. Do not set `WORKER_IN_PROCESS` there.
+- **In-process worker (free plan):** set `WORKER_IN_PROCESS=true` and `WORKER_CONCURRENCY=1` on the web service. The worker starts on a daemon thread during API startup, so an upload wakes the service and is processed in the same instance. No background worker or extra cost. A mid-job spin-down can leave one entry pending; it is reclaimed when the service wakes again.
+
+The `Dockerfile` exposes the app on port `8000`; set `PORT` and the environment variables in the Render dashboard. Keep `REDIS_*`, `VECTOR_BACKEND` and `PINECONE_*` identical across any processes you run; an environment group is the easiest way to prevent drift.
 
 ## Project Structure
 ```text
