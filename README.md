@@ -2,7 +2,7 @@
 
 ## Pinecone migration
 
-Both processes default to `VECTOR_BACKEND=chroma`. The alternate backend uses Pinecone's Documents REST API version `2026-07` with the existing HTTPX dependency. It requires a managed document index with exactly two ranking fields. Configure `embedding` as a 1,024-dimensional cosine dense vector and `sparse_embedding` as a sparse vector. New writes and queries continue to use OpenRouter BGE-M3 and Chroma-hosted SPLADE. The migration command below only copies stored vectors.
+Both processes default to `VECTOR_BACKEND=chroma`. The alternate backend uses Pinecone's Documents REST API version `2026-07` with the existing HTTPX dependency. It requires a managed document index with exactly two ranking fields. Configure `embedding` as a 1,024-dimensional cosine dense vector and `sparse_embedding` as a sparse vector. On the Pinecone backend, new writes and queries use OpenRouter BGE-M3 and local SPLADE. The initial copy preserves the stored vectors. After sparse regeneration, set PINECONE_NAMESPACE_PREFIX on both the API and worker to the exact comparison_namespace_prefix from the successful run, including the trailing underscore.
 
 Run from the API directory with the existing virtual environment. Use an approved source maintenance window or consistent snapshot for the final copy. Pause ingestion and semantic-cache writers and keep the target dedicated to this run. A preliminary dry-run is also useful for sizing. Review any rejected collection or record before proceeding.
 

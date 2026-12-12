@@ -1,18 +1,66 @@
 import json
 import sqlite3
+from array import array
 from threading import Barrier
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from app.db.pinecone import DocumentIndex, make_document, encode
+from app.services import pinecone_vector
 from app.services.pinecone_vector import grouped_ranks, ranked_chunks, get_semantic_question_cache
-from migrate_vectors import copy, dry_run, same_record
+from migrate_vectors import MigrationError, copy, dry_run, regenerate_sparse, same_record, verify_sparse_encoder
 
 
 def document(rid="chunk"):
     return make_document(rid, "leave policy", {"source": "handbook", "document_id": "d", "chunk_index": 0},
                          [0.125] * 1024, {"indices": [1, 7], "values": [0.3, 0.7]})
+
+
+def test_regeneration_isolated_and_repeatable(mocker):
+    ns = "documents_t"
+    manifest = {ns: {"id": "collection", "count": 7}}
+    baseline = {"collection_id": "collection", "question": "leave?", "query_vectors": {"sparse": {}}}
+    sparse = {"indices": [3], "values": [0.25]}
+    mocker.patch.object(pinecone_vector, "sparse_vectors", return_value=[sparse])
+    mocker.patch("migrate_vectors.source_client")
+    mocker.patch("migrate_vectors.inventory", return_value=manifest)
+    mocker.patch("migrate_vectors.verify_records", return_value=True)
+    mocker.patch("migrate_vectors.compare_filters")
+    replay = mocker.patch("migrate_vectors.verify_baseline")
+    index = mocker.Mock(last_write_lsn={})
+    with sqlite3.connect(":memory:") as db:
+        db.executescript("CREATE TABLE state(key PRIMARY KEY,value); CREATE TABLE copied(ns PRIMARY KEY,last_id);"
+                         "CREATE TABLE docs(ns,id,payload,PRIMARY KEY(ns,id));")
+        for n in range(7):
+            db.execute("INSERT INTO docs VALUES (?,?,?)", (ns, str(n), encode(document(str(n)))))
+        db.commit()
+        for _ in range(2):
+            regenerate_sparse(db, index, {ns: {"records": 7}}, manifest, baseline)
+        index.upsert.assert_called_once()
+        target, docs = index.upsert.call_args.args
+        assert target == replay.call_args.args[3] + ns and target != ns
+        assert replay.call_args.args[2]["query_vectors"]["sparse"] == sparse
+        assert docs == [{**document(str(n)), "sparse_embedding": sparse} for n in range(7)]
+        assert json.loads(db.execute("SELECT payload FROM docs WHERE id='0'").fetchone()[0]) == document("0")
+
+
+def test_encoder_diagnostics_report_query_and_record_mismatch(mocker, capsys):
+    doc = document()
+    baseline = {"question": "private question", "query_vectors": {"sparse": doc["sparse_embedding"]}}
+    mocker.patch.object(pinecone_vector, "sparse_vectors",
+                        return_value=[{"indices": [1, 8], "values": [0.8, 0.7]}])
+    with sqlite3.connect(":memory:") as db:
+        db.execute("CREATE TABLE docs(ns,id,payload)")
+        db.execute("INSERT INTO docs VALUES ('documents_t','chunk',?)", (encode(doc),))
+        with pytest.raises(MigrationError, match="Local SPLADE differs"):
+            verify_sparse_encoder(db, baseline)
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [row["sparse_mismatch"] for row in rows] == ["baseline_query", "record_1"]
+    for row in rows:
+        assert row["missing_ids"] == row["extra_ids"] == row["weights_outside_tolerance"] == 1
+        assert row["max_weight_error"] == pytest.approx(0.5)
 
 
 def test_rank_intersects_before_grouping_and_uses_zero_based_ranks():
@@ -21,6 +69,39 @@ def test_rank_intersects_before_grouping_and_uses_zero_based_ranks():
     result = grouped_ranks(dense, sparse, 5)
     assert [rid for rid, _ in result] == ["a", "c"]
     assert result[0][1] == pytest.approx(-0.0165847)
+
+
+def test_upload_retry_only_embeds_and_writes_missing_chunks(mocker, monkeypatch):
+    monkeypatch.setenv("PINECONE_NAMESPACE_PREFIX", "splade_test_")
+    index = mocker.patch.object(pinecone_vector, "get_index").return_value
+    index.fetch.return_value = {"d-1": {"document_id": "d"}}
+    expected = document("d-0")
+    dense = mocker.patch.object(pinecone_vector, "embed_texts", return_value=[expected["embedding"]])
+    encoder = mocker.patch.object(pinecone_vector, "_encoder").return_value
+    encoder.embed.return_value = [SimpleNamespace(indices=array("i", [1, 7]), values=array("d", [0.3, 0.7]))]
+    chunks = [{"index": 0, "text": "leave policy"}, {"index": 1, "text": "existing chunk"}]
+
+    assert pinecone_vector.store_document_chunks(chunks, "handbook", "d", "org")
+    index.fetch.assert_called_once_with("splade_test_documents_org", ["d-0", "d-1"], ["document_id"])
+    dense.assert_called_once_with(["leave policy"], model="baai/bge-m3")
+    encoder.embed.assert_called_once_with(["leave policy"], batch_size=1)
+    index.upsert.assert_called_once_with("splade_test_documents_org", [expected])
+
+
+def test_filtered_retrieval_returns_only_passage_text(mocker, monkeypatch):
+    monkeypatch.delenv("PINECONE_NAMESPACE_PREFIX", raising=False)
+    doc = document()
+    embed = mocker.patch.object(pinecone_vector, "_embed",
+                                return_value=[(doc["embedding"], doc["sparse_embedding"])])
+    index = mocker.patch.object(pinecone_vector, "get_index").return_value
+    index.search.return_value = [{"_id": "chunk", "document_id": "d"}]
+    index.fetch.return_value = {"chunk": doc}
+
+    assert pinecone_vector.search_document_chunks("leave?", "org", 1, "d") == ["leave policy"]
+    embed.assert_called_once_with(["leave?"])
+    index.fetch.assert_called_once_with("documents_org", ["chunk"], ["text", "document_id"])
+    index.fetch.return_value = {"chunk": {**doc, "document_id": "another-document"}}
+    assert pinecone_vector.search_document_chunks("leave?", "org", 1, "d") == []
 
 
 def test_document_round_trip_and_lossless_limits():
@@ -62,7 +143,8 @@ def test_rest_search_and_fetch_use_the_same_tenant_and_document(monkeypatch):
     assert [r["text"] for r in hits] == ["leave policy"]
 
 
-def test_cache_threshold_and_filename_filter(mocker):
+def test_cache_threshold_and_filename_filter(mocker, monkeypatch):
+    monkeypatch.setenv("PINECONE_NAMESPACE_PREFIX", "splade_test_")
     mocker.patch("app.services.pinecone_vector.embed_texts", return_value=[[0.5] * 1024])
     index = mocker.patch("app.services.pinecone_vector.get_index").return_value
     hit = {"_score": 0.7, "text": "answer", "question": "old", "source": "file"}
@@ -70,7 +152,7 @@ def test_cache_threshold_and_filename_filter(mocker):
     assert get_semantic_question_cache("new", "file", "org") is None
     hit["_score"] = 0.71
     assert get_semantic_question_cache("new", "file", "org")["answer"] == "answer"
-    assert index.search.call_args.args[0] == "semantic_cache_org"
+    assert index.search.call_args.args[0] == "splade_test_semantic_cache_org"
     assert index.search.call_args.args[4] == {"source": {"$eq": "file"}}
 
 

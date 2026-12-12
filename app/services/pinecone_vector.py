@@ -1,28 +1,36 @@
 import hashlib
+import os
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 
 import httpx
-from chromadb.utils.embedding_functions import ChromaCloudSpladeEmbeddingFunction
 from loguru import logger
 
 from app.clients.openrouter import OPENROUTER_EMBEDDING_MODEL, embed_texts
-from app.db.pinecone import DENSE_MODEL, batches, get_index, make_document
+from app.db.pinecone import DENSE_MODEL, SPARSE_MODEL, batches, get_index, make_document
 
 
 @lru_cache(maxsize=1)
 def _encoder():
-    return ChromaCloudSpladeEmbeddingFunction()
+    from fastembed import SparseTextEmbedding
+
+    return SparseTextEmbedding(model_name=SPARSE_MODEL)
 
 
-def _embed(texts, *, query=False):
+def sparse_vectors(texts):
+    return [{"indices": row.indices.tolist(), "values": row.values.tolist()}
+            for row in _encoder().embed(texts, batch_size=1)]
+
+
+def _embed(texts):
     if OPENROUTER_EMBEDDING_MODEL != DENSE_MODEL:
         raise ValueError("Configured dense model differs from the verified index")
     dense = embed_texts(texts, model=DENSE_MODEL)
-    sparse = _encoder().embed_query(texts) if query else _encoder()(texts)
+    # SPLADE uses the same encoder for queries and passages.
+    sparse = sparse_vectors(texts)
     if len(dense) != len(texts) or len(sparse) != len(texts):
         raise ValueError("Embedding response count mismatch")
-    return list(zip(dense, [s.to_dict() for s in sparse], strict=True))
+    return list(zip(dense, sparse, strict=True))
 
 
 def grouped_ranks(dense_hits, sparse_hits, n):
@@ -56,10 +64,15 @@ def ranked_chunks(index, namespace, dense, sparse, n, document_id):
     return [{"id": rid, "score": score, "text": docs[rid]["text"]} for rid, score in ranked]
 
 
+def tenant_namespace(collection, tenant_id):
+    prefix = os.getenv("PINECONE_NAMESPACE_PREFIX", "")
+    return f"{prefix}{collection}_{tenant_id or 'default'}"
+
+
 def store_document_chunks(chunks, file_name, document_id=None, tenant_id=None):
     try:
         index = get_index()
-        namespace = f"documents_{tenant_id or 'default'}"
+        namespace = tenant_namespace("documents", tenant_id)
         source_id = document_id or file_name
         for start in range(0, len(chunks), 32):
             part = chunks[start:start + 32]
@@ -88,8 +101,8 @@ def store_document_chunks(chunks, file_name, document_id=None, tenant_id=None):
 
 def search_document_chunks(question, tenant_id=None, n=5, document_id=None):
     try:
-        dense, sparse = _embed([question], query=True)[0]
-        rows = ranked_chunks(get_index(), f"documents_{tenant_id or 'default'}",
+        dense, sparse = _embed([question])[0]
+        rows = ranked_chunks(get_index(), tenant_namespace("documents", tenant_id),
                              dense, sparse, n, document_id)
         return [row["text"] for row in rows]
     except Exception as error:
@@ -102,7 +115,7 @@ def get_semantic_question_cache(question, file_name, tenant_id=None, threshold=0
         if OPENROUTER_EMBEDDING_MODEL != DENSE_MODEL:
             raise ValueError("Configured dense model differs from the verified index")
         dense = embed_texts([question], model=DENSE_MODEL)[0]
-        hits = get_index().search(f"semantic_cache_{tenant_id or 'default'}", "embedding", dense,
+        hits = get_index().search(tenant_namespace("semantic_cache", tenant_id), "embedding", dense,
                                   1, {"source": {"$eq": file_name}}, ["source", "question", "text"])
         if hits and hits[0]["_score"] > 1 - threshold:
             hit = hits[0]
@@ -118,6 +131,6 @@ def save_semantic_question_cache(question, answer, file_name, tenant_id=None):
         cache_id = hashlib.sha256(f"{question}{file_name}{tenant_id or ''}".encode()).hexdigest()
         dense, sparse = _embed([answer])[0]
         doc = make_document(cache_id, answer, {"question": question, "source": file_name}, dense, sparse)
-        get_index().upsert(f"semantic_cache_{tenant_id or 'default'}", [doc])
+        get_index().upsert(tenant_namespace("semantic_cache", tenant_id), [doc])
     except Exception as error:
         logger.error("Pinecone semantic write failed ({})", type(error).__name__)

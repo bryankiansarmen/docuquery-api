@@ -2,12 +2,14 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
 import struct
 import sys
 import time
+from uuid import uuid4
 from statistics import median
 
 import chromadb
@@ -235,6 +237,12 @@ def same_record(source, target):
 def verify_records(db, index, counts):
     stats = index.request("/describe_index_stats", {})
     actual = {ns: meta["vectorCount"] for ns, meta in stats["namespaces"].items() if meta["vectorCount"]}
+    run = db.execute("SELECT value FROM state WHERE key='regeneration_id'").fetchone()
+    if run:
+        for ns in counts:
+            comparison = f"splade_{run[0]}_{ns}"
+            if comparison not in counts:
+                actual.pop(comparison, None)
     if actual != {ns: value["records"] for ns, value in counts.items() if value["records"]}:
         return False
     for ns in counts:
@@ -243,7 +251,7 @@ def verify_records(db, index, counts):
             doc = json.loads(sentinel[0])
             where = ({"$and": [{"document_id": {"$eq": doc["document_id"]}},
                                {"chunk_index": {"$eq": doc["chunk_index"]}}]}
-                     if ns.startswith("documents_") else {"source": {"$eq": doc["source"]}})
+                     if "document_id" in doc else {"source": {"$eq": doc["source"]}})
             hits = index.search(ns, "embedding", doc["embedding"], 1, where, ["source"])
             if not hits or hits[0]["source"] != doc["source"]:
                 return False
@@ -259,7 +267,33 @@ def verify_records(db, index, counts):
     return True
 
 
-def verify_baseline(db, index, baseline):
+def verify_sparse_encoder(db, baseline):
+    from app.services.pinecone_vector import sparse_vectors
+
+    def check(sample, text, expected):
+        actual, = sparse_vectors([text])
+        old = dict(zip(expected["indices"], expected["values"], strict=True))
+        new = dict(zip(actual["indices"], actual["values"], strict=True))
+        shared = old.keys() & new.keys()
+        drift = [abs(old[i] - new[i]) for i in shared
+                 if not math.isclose(old[i], new[i], rel_tol=1e-4, abs_tol=1e-6)]
+        if actual["indices"] == expected["indices"] and not drift:
+            return True
+        print(json.dumps({"sparse_mismatch": sample, "shared_ids": len(shared),
+                          "missing_ids": len(old.keys() - new.keys()), "extra_ids": len(new.keys() - old.keys()),
+                          "weights_outside_tolerance": len(drift), "max_weight_error": max(drift, default=0)}))
+        return False
+
+    passed = check("baseline_query", baseline["question"], baseline["query_vectors"]["sparse"])
+    for number, (payload,) in enumerate(db.execute("SELECT payload FROM docs ORDER BY ns,id"), 1):
+        doc = json.loads(payload)
+        if not check(f"record_{number}", doc["text"], doc["sparse_embedding"]):
+            passed = False
+    if not passed:
+        raise MigrationError("Local SPLADE differs from the captured Chroma vector; keep source active")
+
+
+def verify_baseline(db, index, baseline, prefix=""):
     from app.services.pinecone_vector import _embed, ranked_chunks
     source = json.loads(db.execute("SELECT value FROM state WHERE key='source'").fetchone()[0])[-1]
     ns = next((name for name, info in source.items() if info["id"] == baseline["collection_id"]), None)
@@ -268,7 +302,7 @@ def verify_baseline(db, index, baseline):
     vectors = baseline["query_vectors"]
 
     def search(doc_id):
-        return ranked_chunks(index, ns, vectors["dense"], vectors["sparse"], 5, doc_id)
+        return ranked_chunks(index, prefix + ns, vectors["dense"], vectors["sparse"], 5, doc_id)
 
     missing = "__docuquery_missing__"
     while db.execute("SELECT 1 FROM docs WHERE ns=? AND json_extract(CAST(payload AS TEXT),'$.document_id')=?",
@@ -291,8 +325,8 @@ def verify_baseline(db, index, baseline):
             times.append(duration)
     for i in range(34):
         start = time.perf_counter()
-        dense, sparse = _embed([baseline["question"]], query=True)[0]
-        rows = ranked_chunks(index, ns, dense, sparse, 5, baseline["document_id"])
+        dense, sparse = _embed([baseline["question"]])[0]
+        rows = ranked_chunks(index, prefix + ns, dense, sparse, 5, baseline["document_id"])
         duration = (time.perf_counter() - start) * 1000
         if [r["id"] for r in rows] != expected:
             differences.append({"text_request": i, "result_ids": [r["id"] for r in rows]})
@@ -308,9 +342,15 @@ def verify_baseline(db, index, baseline):
     if (differences or p95 > chroma["p95"] * 1.2
             or sorted(text_times)[28] > 1.2 * baseline["warm_latency"]["text_retrieval_ms"]["p95"]):
         raise MigrationError("Retrieval or latency gate failed; keep source active")
+    if prefix:
+        from app.clients.openrouter import get_chat_client
+        from app.services.llm import generate_answer
+        answer = generate_answer(baseline["question"], [row["text"] for row in rows], [], get_chat_client())
+        print(json.dumps({"generated_answer": answer, "reference_answer": baseline["reference_answer"],
+                          "retrieved_source": baseline["filename"], "supporting_chunks": expected}))
 
 
-def compare_filters(db, index, baseline):
+def compare_filters(db, index, baseline, prefix="", local_sparse=None):
     from chromadb.api.types import SparseVector
     from app.services.pinecone_vector import ranked_chunks
     source = source_client()
@@ -336,7 +376,7 @@ def compare_filters(db, index, baseline):
                 if scope:
                     query = query.where(K("document_id") == scope)
                 a = [r["id"] for r in col.search(query).rows()[0]]
-                b = [r["id"] for r in ranked_chunks(index, ns, dense, sparse, 5, scope)]
+                b = [r["id"] for r in ranked_chunks(index, prefix + ns, dense, local_sparse or sparse, 5, scope)]
                 print(json.dumps({"namespace": ns, "document_filter": scope, "chroma_ids": a,
                                   "pinecone_ids": b, "overlap": len(set(a) & set(b)) / max(len(a), len(b))
                                   if a or b else None}))
@@ -346,7 +386,7 @@ def compare_filters(db, index, baseline):
                 query = (Search().where(K("source") == filename).rank(Knn(query=dense, key=K.EMBEDDING))
                          .limit(1).select(K.SCORE))
                 a = col.search(query).rows()[0]
-                b = index.search(ns, "embedding", dense, 1, {"source": {"$eq": filename}}, ["source"])
+                b = index.search(prefix + ns, "embedding", dense, 1, {"source": {"$eq": filename}}, ["source"])
                 left = a[0]["id"] if a else None
                 right = b[0]["_id"] if b else None
                 hit_a = bool(a and a[0]["score"] < 0.3)
@@ -358,10 +398,61 @@ def compare_filters(db, index, baseline):
         raise MigrationError("Filter, top-k or semantic-cache parity failed")
 
 
+def regenerate_sparse(db, index, counts, manifest, baseline):
+    from app.services.pinecone_vector import sparse_vectors
+
+    if sum(item["records"] for item in counts.values()) != 7:
+        raise MigrationError("Regeneration approved for the seven-record snapshot only")
+    if inventory(source_client()) != manifest or baseline["collection_id"] not in {
+        info["id"] for info in manifest.values()
+    }:
+        raise MigrationError("Source or baseline differs from the approved snapshot")
+    # Persist a random namespace allocation before the first write so retries use the same IDs.
+    with db:
+        db.execute("INSERT OR IGNORE INTO state VALUES ('regeneration_id',?)", (uuid4().hex,))
+    run_id = db.execute("SELECT value FROM state WHERE key='regeneration_id'").fetchone()[0]
+    if len(run_id) != 32 or any(ch not in "0123456789abcdef" for ch in run_id):
+        raise MigrationError("Invalid namespace allocation")
+    prefix = f"splade_{run_id}_"
+    print(json.dumps({"comparison_namespace_prefix": prefix}))
+    query_sparse, = sparse_vectors([baseline["question"]])
+    # The approved snapshot is small enough to stage and validate every replacement before writing.
+    with sqlite3.connect(":memory:") as staged:
+        db.backup(staged)
+        targets = {}
+        for ns, info in counts.items():
+            target = identifier(prefix + ns)
+            targets[target] = info
+            for rid, payload in db.execute("SELECT id,payload FROM docs WHERE ns=? ORDER BY id", (ns,)):
+                doc = json.loads(payload)
+                sparse, = sparse_vectors([doc["text"]])
+                metadata = {k: v for k, v in doc.items() if k not in {"_id", "text", "embedding", "sparse_embedding"}}
+                new = make_document(rid, doc["text"], metadata, doc["embedding"], sparse)
+                staged.execute("INSERT INTO docs VALUES (?,?,?)", (target, rid, encode(new)))
+        copy(staged, index, targets)
+        deadline = time.monotonic() + 180
+        while not verify_records(staged, index, counts | targets):
+            if time.monotonic() >= deadline:
+                raise MigrationError("Original or regenerated record comparison failed or visibility timed out")
+            time.sleep(3)
+        with db:
+            for ns in targets:
+                checkpoint = staged.execute("SELECT last_id FROM copied WHERE ns=?", (ns,)).fetchone()
+                if checkpoint:
+                    db.execute("INSERT OR REPLACE INTO copied VALUES (?,?)", (ns, checkpoint[0]))
+                    if ns in index.last_write_lsn:
+                        db.execute("INSERT OR REPLACE INTO state VALUES (?,?)",
+                                   ("lsn:" + ns, str(index.last_write_lsn[ns])))
+    print(json.dumps({"verified_regenerated_records": {ns: info["records"] for ns, info in targets.items()}}))
+    compare_filters(db, index, baseline, prefix, query_sparse)
+    local_baseline = {**baseline, "query_vectors": {**baseline["query_vectors"], "sparse": query_sparse}}
+    verify_baseline(db, index, local_baseline, prefix)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group(required=True)
-    for mode in ("dry-run", "copy", "verify"):
+    for mode in ("dry-run", "copy", "verify", "verify-encoder", "regenerate-sparse"):
         modes.add_argument(f"--{mode}", action="store_true")
     parser.add_argument("--snapshot", required=True, type=Path)
     parser.add_argument("--baseline", type=Path)
@@ -372,11 +463,15 @@ def main():
     if args.dry_run:
         print(json.dumps(dry_run(args.snapshot), indent=2))
         return
-    if not args.snapshot.is_file() or (args.verify and not args.baseline):
+    if not args.snapshot.is_file() or (not args.copy and not args.baseline):
         parser.error("Existing snapshot required, plus --baseline for verification")
     with sqlite3.connect(args.snapshot) as db:
         if not db.execute("SELECT 1 FROM state WHERE key='ready' AND value='1'").fetchone():
             raise MigrationError("Incomplete snapshot")
+        if args.verify_encoder:
+            verify_sparse_encoder(db, json.loads(args.baseline.read_bytes()))
+            print("Sparse encoder matches the captured query and all snapshot records.")
+            return
         counts = summary(db)
         source = json.loads(db.execute("SELECT value FROM state WHERE key='source'").fetchone()[0])[-1]
         if {k: v["count"] for k, v in source.items()} != {k: v["records"] for k, v in counts.items()}:
@@ -385,7 +480,9 @@ def main():
         if args.copy and inventory(source_client()) != source:
             raise MigrationError("Source inventory differs from the frozen snapshot")
         destination(db, index, allow_start=args.copy)
-        if args.copy:
+        if args.regenerate_sparse:
+            regenerate_sparse(db, index, counts, source, json.loads(args.baseline.read_bytes()))
+        elif args.copy:
             copy(db, index, counts)
             print("Copy acknowledged. Run --verify before enabling destination traffic.")
         else:
@@ -396,6 +493,7 @@ def main():
                 time.sleep(3)
             print(json.dumps({"verified_records": {ns: data["records"] for ns, data in counts.items()}}))
             baseline = json.loads(args.baseline.read_bytes())
+            verify_sparse_encoder(db, baseline)
             compare_filters(db, index, baseline)
             verify_baseline(db, index, baseline)
 
