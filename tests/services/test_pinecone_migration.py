@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from threading import Barrier
 
 import httpx
 import pytest
@@ -33,10 +34,12 @@ def test_document_round_trip_and_lossless_limits():
 
 
 def test_rest_search_and_fetch_use_the_same_tenant_and_document(monkeypatch):
+    searches_started = Barrier(2, timeout=5)
     def reply(request):
         assert request.url.path.startswith("/namespaces/documents_org1/documents/")
         body = json.loads(request.content)
         if request.url.path.endswith("/search"):
+            searches_started.wait()
             assert body["filter"] == {"document_id": {"$eq": "d"}}
             assert body["top_k"] == 200
             clause = body["score_by"][0]

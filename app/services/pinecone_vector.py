@@ -1,4 +1,5 @@
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 
 import httpx
@@ -42,8 +43,10 @@ def grouped_ranks(dense_hits, sparse_hits, n):
 
 def ranked_chunks(index, namespace, dense, sparse, n, document_id):
     where = {"document_id": {"$eq": document_id}} if document_id else None
-    dense_hits = index.search(namespace, "embedding", dense, 200, where, ["document_id"])
-    sparse_hits = index.search(namespace, "sparse_embedding", sparse, 200, where, ["document_id"])
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        dense_request = worker.submit(index.search, namespace, "embedding", dense, 200, where, ["document_id"])
+        sparse_hits = index.search(namespace, "sparse_embedding", sparse, 200, where, ["document_id"])
+        dense_hits = dense_request.result()
     ranked = grouped_ranks(dense_hits, sparse_hits, n)
     if not ranked:
         return []
