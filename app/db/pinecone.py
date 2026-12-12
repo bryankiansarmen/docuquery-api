@@ -13,6 +13,7 @@ import httpx
 DIMENSION = 1024
 DENSE_MODEL = "baai/bge-m3"
 SPARSE_MODEL = "prithivida/Splade_PP_en_v1"
+HOSTED_SPARSE_MODEL = "pinecone-sparse-english-v0"
 API_VERSION = "2026-07"
 
 
@@ -84,11 +85,11 @@ class DocumentIndex:
                                           "X-Pinecone-Api-Version": API_VERSION,
                                           "Content-Type": "application/json"})
 
-    def request(self, path, body, *, headers_out=None):
+    def request(self, path, body, *, headers_out=None, headers=None):
         payload = encode(body)
         for attempt in range(4):
             try:
-                response = self.http.post(path, content=payload)
+                response = self.http.post(path, content=payload, headers=headers)
             except httpx.TransportError:
                 if attempt == 3:
                     raise
@@ -99,6 +100,24 @@ class DocumentIndex:
                         headers_out.update(response.headers)
                     return response.json()
             time.sleep(2**attempt + random.random())
+
+    def embed_sparse(self, texts, input_type):
+        result = self.request("https://api.pinecone.io/embed", {
+            "model": HOSTED_SPARSE_MODEL,
+            "parameters": {"input_type": input_type, "truncate": "END", "max_tokens_per_sequence": 2048},
+            "inputs": [{"text": text} for text in texts],
+        }, headers={"X-Pinecone-Api-Version": "2025-10"})
+        if result["model"] != HOSTED_SPARSE_MODEL or len(result["data"]) != len(texts):
+            raise ValueError("Unexpected Pinecone inference response")
+        vectors = []
+        for row in result["data"]:
+            pairs = sorted(zip(row["sparse_indices"], row["sparse_values"], strict=True))
+            if not pairs or len(pairs) > 2048 or len({i for i, _ in pairs}) != len(pairs) or any(
+                type(i) is not int or not 0 <= i < 2**32 or not math.isfinite(v) for i, v in pairs
+            ):
+                raise ValueError("Invalid Pinecone sparse vector")
+            vectors.append({"indices": [i for i, _ in pairs], "values": [v for _, v in pairs]})
+        return vectors
 
     def documents(self, namespace, operation, body, *, headers_out=None):
         ns = quote(identifier(namespace), safe="")

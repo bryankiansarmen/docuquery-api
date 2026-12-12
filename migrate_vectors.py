@@ -9,6 +9,7 @@ import sqlite3
 import struct
 import sys
 import time
+from functools import lru_cache
 from uuid import uuid4
 from statistics import median
 
@@ -237,12 +238,13 @@ def same_record(source, target):
 def verify_records(db, index, counts):
     stats = index.request("/describe_index_stats", {})
     actual = {ns: meta["vectorCount"] for ns, meta in stats["namespaces"].items() if meta["vectorCount"]}
-    run = db.execute("SELECT value FROM state WHERE key='regeneration_id'").fetchone()
-    if run:
-        for ns in counts:
-            comparison = f"splade_{run[0]}_{ns}"
-            if comparison not in counts:
-                actual.pop(comparison, None)
+    for key, family in [("regeneration_id", "splade"), ("hosted_sparse_v0_id", "pc_sparse_v0")]:
+        run = db.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
+        if run:
+            for ns in counts:
+                comparison = f"{family}_{run[0]}_{ns}"
+                if comparison not in counts:
+                    actual.pop(comparison, None)
     if actual != {ns: value["records"] for ns, value in counts.items() if value["records"]}:
         return False
     for ns in counts:
@@ -267,8 +269,21 @@ def verify_records(db, index, counts):
     return True
 
 
+@lru_cache(maxsize=1)
+def legacy_encoder():
+    try:
+        from fastembed import SparseTextEmbedding
+    except ImportError as exc:
+        raise MigrationError("Legacy encoder verification needs fastembed==0.9.1 on the migration machine") from exc
+    return SparseTextEmbedding(model_name=SPARSE_MODEL)
+
+
+def sparse_vectors(texts):
+    return [{"indices": row.indices.tolist(), "values": row.values.tolist()}
+            for row in legacy_encoder().embed(texts, batch_size=1)]
+
+
 def verify_sparse_encoder(db, baseline):
-    from app.services.pinecone_vector import sparse_vectors
 
     def check(sample, text, expected):
         actual, = sparse_vectors([text])
@@ -325,7 +340,12 @@ def verify_baseline(db, index, baseline, prefix=""):
             times.append(duration)
     for i in range(34):
         start = time.perf_counter()
-        dense, sparse = _embed([baseline["question"]])[0]
+        if prefix.startswith("pc_sparse_v0_"):
+            dense, sparse = _embed([baseline["question"]], "query")[0]
+        else:
+            from app.clients.openrouter import embed_texts
+            dense, = embed_texts([baseline["question"]], model=DENSE_MODEL)
+            sparse, = sparse_vectors([baseline["question"]])
         rows = ranked_chunks(index, prefix + ns, dense, sparse, 5, baseline["document_id"])
         duration = (time.perf_counter() - start) * 1000
         if [r["id"] for r in rows] != expected:
@@ -398,24 +418,47 @@ def compare_filters(db, index, baseline, prefix="", local_sparse=None):
         raise MigrationError("Filter, top-k or semantic-cache parity failed")
 
 
-def regenerate_sparse(db, index, counts, manifest, baseline):
-    from app.services.pinecone_vector import sparse_vectors
+def check_previous_pilot(db, index, counts):
+    prior = db.execute("SELECT value FROM state WHERE key='regeneration_id'").fetchone()
+    if not prior:
+        return
+    prefix = f"splade_{prior[0]}_"
+    stats = index.request("/describe_index_stats", {})["namespaces"]
+    live = {ns[len(prefix):]: meta["vectorCount"] for ns, meta in stats.items()
+            if ns.startswith(prefix) and meta["vectorCount"]}
+    if live != {ns: info["records"] for ns, info in counts.items() if info["records"]}:
+        raise MigrationError("Prior Pinecone namespaces changed; reconcile live writes before cutover")
+    for ns in live:
+        docs = [json.loads(row[0]) for row in db.execute("SELECT payload FROM docs WHERE ns=?", (ns,))]
+        found = index.fetch(prefix + ns, [doc["_id"] for doc in docs])
+        for doc in docs:
+            actual = dict(found.get(doc["_id"], {}))
+            actual.pop("sparse_embedding", None)
+            del doc["sparse_embedding"]
+            if not same_record(doc, actual):
+                raise MigrationError("Prior Pinecone namespace contents differ from snapshot; reconcile live writes")
 
+
+def regenerate_sparse(db, index, counts, manifest, baseline, *, hosted=False):
     if sum(item["records"] for item in counts.values()) != 7:
         raise MigrationError("Regeneration approved for the seven-record snapshot only")
+    if hosted:
+        check_previous_pilot(db, index, counts)
     if inventory(source_client()) != manifest or baseline["collection_id"] not in {
         info["id"] for info in manifest.values()
     }:
         raise MigrationError("Source or baseline differs from the approved snapshot")
     # Persist a random namespace allocation before the first write so retries use the same IDs.
+    state_key = "hosted_sparse_v0_id" if hosted else "regeneration_id"
     with db:
-        db.execute("INSERT OR IGNORE INTO state VALUES ('regeneration_id',?)", (uuid4().hex,))
-    run_id = db.execute("SELECT value FROM state WHERE key='regeneration_id'").fetchone()[0]
+        db.execute("INSERT OR IGNORE INTO state VALUES (?,?)", (state_key, uuid4().hex))
+    run_id = db.execute("SELECT value FROM state WHERE key=?", (state_key,)).fetchone()[0]
     if len(run_id) != 32 or any(ch not in "0123456789abcdef" for ch in run_id):
         raise MigrationError("Invalid namespace allocation")
-    prefix = f"splade_{run_id}_"
+    prefix = f"pc_sparse_v0_{run_id}_" if hosted else f"splade_{run_id}_"
     print(json.dumps({"comparison_namespace_prefix": prefix}))
-    query_sparse, = sparse_vectors([baseline["question"]])
+    query_sparse, = (index.embed_sparse([baseline["question"]], "query") if hosted
+                     else sparse_vectors([baseline["question"]]))
     # The approved snapshot is small enough to stage and validate every replacement before writing.
     with sqlite3.connect(":memory:") as staged:
         db.backup(staged)
@@ -425,7 +468,7 @@ def regenerate_sparse(db, index, counts, manifest, baseline):
             targets[target] = info
             for rid, payload in db.execute("SELECT id,payload FROM docs WHERE ns=? ORDER BY id", (ns,)):
                 doc = json.loads(payload)
-                sparse, = sparse_vectors([doc["text"]])
+                sparse, = (index.embed_sparse([doc["text"]], "passage") if hosted else sparse_vectors([doc["text"]]))
                 metadata = {k: v for k, v in doc.items() if k not in {"_id", "text", "embedding", "sparse_embedding"}}
                 new = make_document(rid, doc["text"], metadata, doc["embedding"], sparse)
                 staged.execute("INSERT INTO docs VALUES (?,?,?)", (target, rid, encode(new)))
@@ -452,7 +495,7 @@ def regenerate_sparse(db, index, counts, manifest, baseline):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group(required=True)
-    for mode in ("dry-run", "copy", "verify", "verify-encoder", "regenerate-sparse"):
+    for mode in ("dry-run", "copy", "verify", "verify-encoder", "regenerate-sparse", "regenerate-hosted"):
         modes.add_argument(f"--{mode}", action="store_true")
     parser.add_argument("--snapshot", required=True, type=Path)
     parser.add_argument("--baseline", type=Path)
@@ -480,8 +523,9 @@ def main():
         if args.copy and inventory(source_client()) != source:
             raise MigrationError("Source inventory differs from the frozen snapshot")
         destination(db, index, allow_start=args.copy)
-        if args.regenerate_sparse:
-            regenerate_sparse(db, index, counts, source, json.loads(args.baseline.read_bytes()))
+        if args.regenerate_sparse or args.regenerate_hosted:
+            regenerate_sparse(db, index, counts, source, json.loads(args.baseline.read_bytes()),
+                              hosted=args.regenerate_hosted)
         elif args.copy:
             copy(db, index, counts)
             print("Copy acknowledged. Run --verify before enabling destination traffic.")

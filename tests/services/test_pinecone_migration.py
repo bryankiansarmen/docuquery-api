@@ -1,8 +1,6 @@
 import json
 import sqlite3
-from array import array
 from threading import Barrier
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -18,18 +16,20 @@ def document(rid="chunk"):
                          [0.125] * 1024, {"indices": [1, 7], "values": [0.3, 0.7]})
 
 
-def test_regeneration_isolated_and_repeatable(mocker):
+@pytest.mark.parametrize("hosted", [False, True])
+def test_regeneration_isolated_and_repeatable(mocker, hosted):
     ns = "documents_t"
     manifest = {ns: {"id": "collection", "count": 7}}
     baseline = {"collection_id": "collection", "question": "leave?", "query_vectors": {"sparse": {}}}
     sparse = {"indices": [3], "values": [0.25]}
-    mocker.patch.object(pinecone_vector, "sparse_vectors", return_value=[sparse])
+    legacy = mocker.patch("migrate_vectors.sparse_vectors", return_value=[sparse])
     mocker.patch("migrate_vectors.source_client")
     mocker.patch("migrate_vectors.inventory", return_value=manifest)
     mocker.patch("migrate_vectors.verify_records", return_value=True)
     mocker.patch("migrate_vectors.compare_filters")
     replay = mocker.patch("migrate_vectors.verify_baseline")
     index = mocker.Mock(last_write_lsn={})
+    index.embed_sparse.return_value = [sparse]
     with sqlite3.connect(":memory:") as db:
         db.executescript("CREATE TABLE state(key PRIMARY KEY,value); CREATE TABLE copied(ns PRIMARY KEY,last_id);"
                          "CREATE TABLE docs(ns,id,payload,PRIMARY KEY(ns,id));")
@@ -37,10 +37,15 @@ def test_regeneration_isolated_and_repeatable(mocker):
             db.execute("INSERT INTO docs VALUES (?,?,?)", (ns, str(n), encode(document(str(n)))))
         db.commit()
         for _ in range(2):
-            regenerate_sparse(db, index, {ns: {"records": 7}}, manifest, baseline)
+            regenerate_sparse(db, index, {ns: {"records": 7}}, manifest, baseline, hosted=hosted)
         index.upsert.assert_called_once()
         target, docs = index.upsert.call_args.args
         assert target == replay.call_args.args[3] + ns and target != ns
+        if hosted:
+            assert target.startswith("pc_sparse_v0_")
+            legacy.assert_not_called()
+            index.embed_sparse.assert_any_call(["leave?"], "query")
+            index.embed_sparse.assert_any_call(["leave policy"], "passage")
         assert replay.call_args.args[2]["query_vectors"]["sparse"] == sparse
         assert docs == [{**document(str(n)), "sparse_embedding": sparse} for n in range(7)]
         assert json.loads(db.execute("SELECT payload FROM docs WHERE id='0'").fetchone()[0]) == document("0")
@@ -49,7 +54,7 @@ def test_regeneration_isolated_and_repeatable(mocker):
 def test_encoder_diagnostics_report_query_and_record_mismatch(mocker, capsys):
     doc = document()
     baseline = {"question": "private question", "query_vectors": {"sparse": doc["sparse_embedding"]}}
-    mocker.patch.object(pinecone_vector, "sparse_vectors",
+    mocker.patch("migrate_vectors.sparse_vectors",
                         return_value=[{"indices": [1, 8], "values": [0.8, 0.7]}])
     with sqlite3.connect(":memory:") as db:
         db.execute("CREATE TABLE docs(ns,id,payload)")
@@ -77,14 +82,13 @@ def test_upload_retry_only_embeds_and_writes_missing_chunks(mocker, monkeypatch)
     index.fetch.return_value = {"d-1": {"document_id": "d"}}
     expected = document("d-0")
     dense = mocker.patch.object(pinecone_vector, "embed_texts", return_value=[expected["embedding"]])
-    encoder = mocker.patch.object(pinecone_vector, "_encoder").return_value
-    encoder.embed.return_value = [SimpleNamespace(indices=array("i", [1, 7]), values=array("d", [0.3, 0.7]))]
+    index.embed_sparse.return_value = [expected["sparse_embedding"]]
     chunks = [{"index": 0, "text": "leave policy"}, {"index": 1, "text": "existing chunk"}]
 
     assert pinecone_vector.store_document_chunks(chunks, "handbook", "d", "org")
     index.fetch.assert_called_once_with("splade_test_documents_org", ["d-0", "d-1"], ["document_id"])
     dense.assert_called_once_with(["leave policy"], model="baai/bge-m3")
-    encoder.embed.assert_called_once_with(["leave policy"], batch_size=1)
+    index.embed_sparse.assert_called_once_with(["leave policy"], "passage")
     index.upsert.assert_called_once_with("splade_test_documents_org", [expected])
 
 
@@ -98,7 +102,7 @@ def test_filtered_retrieval_returns_only_passage_text(mocker, monkeypatch):
     index.fetch.return_value = {"chunk": doc}
 
     assert pinecone_vector.search_document_chunks("leave?", "org", 1, "d") == ["leave policy"]
-    embed.assert_called_once_with(["leave?"])
+    embed.assert_called_once_with(["leave?"], "query")
     index.fetch.assert_called_once_with("documents_org", ["chunk"], ["text", "document_id"])
     index.fetch.return_value = {"chunk": {**doc, "document_id": "another-document"}}
     assert pinecone_vector.search_document_chunks("leave?", "org", 1, "d") == []
@@ -112,6 +116,28 @@ def test_document_round_trip_and_lossless_limits():
         make_document("id", "x" * 41000, {}, doc["embedding"], doc["sparse_embedding"])
     with pytest.raises(ValueError):
         make_document("id", "", {"nested": {"x": 1}}, doc["embedding"], doc["sparse_embedding"])
+
+
+def test_hosted_inference_uses_control_plane_and_preserves_coordinate_weights(monkeypatch):
+    model = "pinecone-sparse-english-v0"
+    def reply(request):
+        assert str(request.url) == "https://api.pinecone.io/embed"
+        assert request.headers["Api-Key"] == "fixture"
+        assert request.headers["X-Pinecone-Api-Version"] == "2025-10"
+        body = json.loads(request.content)
+        assert body["model"] == model and body["parameters"]["input_type"] == "query"
+        assert body["inputs"] == [{"text": "leave?"}]
+        return httpx.Response(200, json={"model": model, "data": [
+            {"sparse_indices": [7, 1], "sparse_values": [0.7, 0.3]}]})
+
+    monkeypatch.setenv("PINECONE_API_KEY", "fixture")
+    monkeypatch.setenv("PINECONE_INDEX_HOST", "test.svc.use1.pinecone.io")
+    index = DocumentIndex()
+    headers = index.http.headers
+    index.http.close()
+    with httpx.Client(base_url=f"https://{index.host}", headers=headers, transport=httpx.MockTransport(reply)) as http:
+        index.http = http
+        assert index.embed_sparse(["leave?"], "query") == [{"indices": [1, 7], "values": [0.3, 0.7]}]
 
 
 def test_rest_search_and_fetch_use_the_same_tenant_and_document(monkeypatch):
@@ -199,6 +225,7 @@ def test_selector_binds_the_same_api_for_worker_and_ask(monkeypatch):
     names = ("store_document_chunks", "search_document_chunks",
              "get_semantic_question_cache", "save_semantic_question_cache")
     try:
+        monkeypatch.setenv("PINECONE_NAMESPACE_PREFIX", "pc_sparse_v0_test_")
         for name, adapter in [("pinecone", pinecone_vector), ("chroma", chroma_vector)]:
             monkeypatch.setenv("VECTOR_BACKEND", name)
             importlib.reload(vector)

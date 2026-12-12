@@ -1,33 +1,19 @@
 import hashlib
 import os
 from concurrent.futures import ThreadPoolExecutor
-from functools import lru_cache
 
 import httpx
 from loguru import logger
 
 from app.clients.openrouter import OPENROUTER_EMBEDDING_MODEL, embed_texts
-from app.db.pinecone import DENSE_MODEL, SPARSE_MODEL, batches, get_index, make_document
+from app.db.pinecone import DENSE_MODEL, batches, get_index, make_document
 
 
-@lru_cache(maxsize=1)
-def _encoder():
-    from fastembed import SparseTextEmbedding
-
-    return SparseTextEmbedding(model_name=SPARSE_MODEL)
-
-
-def sparse_vectors(texts):
-    return [{"indices": row.indices.tolist(), "values": row.values.tolist()}
-            for row in _encoder().embed(texts, batch_size=1)]
-
-
-def _embed(texts):
+def _embed(texts, input_type="passage"):
     if OPENROUTER_EMBEDDING_MODEL != DENSE_MODEL:
         raise ValueError("Configured dense model differs from the verified index")
     dense = embed_texts(texts, model=DENSE_MODEL)
-    # SPLADE uses the same encoder for queries and passages.
-    sparse = sparse_vectors(texts)
+    sparse = get_index().embed_sparse(texts, input_type)
     if len(dense) != len(texts) or len(sparse) != len(texts):
         raise ValueError("Embedding response count mismatch")
     return list(zip(dense, sparse, strict=True))
@@ -101,7 +87,7 @@ def store_document_chunks(chunks, file_name, document_id=None, tenant_id=None):
 
 def search_document_chunks(question, tenant_id=None, n=5, document_id=None):
     try:
-        dense, sparse = _embed([question])[0]
+        dense, sparse = _embed([question], "query")[0]
         rows = ranked_chunks(get_index(), tenant_namespace("documents", tenant_id),
                              dense, sparse, n, document_id)
         return [row["text"] for row in rows]
