@@ -2,7 +2,7 @@
 
 ## Pinecone migration
 
-Both processes default to `VECTOR_BACKEND=chroma`. The alternate backend uses Pinecone's Documents REST API version `2026-07` with the existing HTTPX dependency. It requires a managed document index with exactly two ranking fields. Configure `embedding` as a 1,024-dimensional cosine dense vector and `sparse_embedding` as a sparse vector. On the Pinecone backend, new writes and queries use OpenRouter BGE-M3 and local SPLADE. The initial copy preserves the stored vectors. After sparse regeneration, set PINECONE_NAMESPACE_PREFIX on both the API and worker to the exact comparison_namespace_prefix from the successful run, including the trailing underscore.
+Both processes default to `VECTOR_BACKEND=chroma`. The alternate backend uses Pinecone's Documents REST API version `2026-07` with the existing HTTPX dependency. It requires a managed document index with exactly two ranking fields. Configure `embedding` as a 1,024-dimensional cosine dense vector and `sparse_embedding` as a sparse vector. On the Pinecone backend, new writes and queries use OpenRouter BGE-M3 and hosted pinecone-sparse-english-v0. Documents use passage embeddings and questions use query embeddings. The initial copy preserves the stored vectors. After hosted regeneration, set PINECONE_NAMESPACE_PREFIX on both the API and worker to the exact comparison_namespace_prefix from the successful run, including the trailing underscore.
 
 Run from the API directory with the existing virtual environment. Use an approved source maintenance window or consistent snapshot for the final copy. Pause ingestion and semantic-cache writers and keep the target dedicated to this run. A preliminary dry-run is also useful for sizing. Review any rejected collection or record before proceeding.
 
@@ -20,6 +20,8 @@ After approval, configure `PINECONE_API_KEY`, `PINECONE_INDEX_NAME` and `PINECON
 .\.venv\Scripts\python.exe migrate_vectors.py --copy --snapshot $snapshot
 .\.venv\Scripts\python.exe migrate_vectors.py --verify --snapshot $snapshot --baseline $baseline
 ```
+
+For the approved seven-record snapshot, pause writers and run `migrate_vectors.py --regenerate-hosted --snapshot $snapshot --baseline $baseline` from the virtual environment. It creates comparison namespaces on the existing index, checks the records, and replays the baseline. Review the generated answer and use the printed pc_sparse_v0_ prefix only after verification passes. Legacy SPLADE verification requires fastembed==0.9.1 on the migration machine only.
 
 Copy checkpoints follow acknowledged upserts. Verification polls for visibility, compares every stored record, replays filters and checks the handbook result, cache behavior and latency. It reports gate failures with a nonzero exit. Keep the full verification output private. Use the same host/network used for the Chroma baseline. Only after acceptance, switch **both** API and worker to `VECTOR_BACKEND=pinecone` while writes are held. Restore the previous configuration to roll back the read-only pilot. After new writes, the old snapshot alone cannot serve the new data. Agree on the recovery window before enabling them.
 
