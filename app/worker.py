@@ -10,7 +10,7 @@ from app.services.stream import (
     create_consumer_group,
 )
 from app.services.pdf import extract_text_from_pdf, chunk_text
-from app.services.vector import store_document_chunks
+from app.services.pinecone_vector import store_document_chunks
 from app.services.document import save_document_metadata_sync
 from app.services.cache import save_document_metadata as save_redis_metadata
 from app.models.schemas import DocumentMetadata, JobStatus

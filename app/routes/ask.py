@@ -5,7 +5,7 @@ from app.models.schemas import Question
 from app.services.store import get_store
 from app.clients.openrouter import get_chat_client
 from app.services.llm import generate_answer
-from app.services.vector import search_document_chunks, get_semantic_question_cache, save_semantic_question_cache
+from app.services.pinecone_vector import search_document_chunks, get_semantic_question_cache, save_semantic_question_cache
 from app.services.cache import create_answer_key, get_answer_cache, save_answer_cache, get_active_document
 from app.services.chat import get_chat_history, save_chat_turn
 from app.services.document import get_document_metadata

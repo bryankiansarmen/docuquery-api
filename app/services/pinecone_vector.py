@@ -3,10 +3,17 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
+from dotenv import load_dotenv
 from loguru import logger
+
+load_dotenv()
 
 from app.clients.openrouter import OPENROUTER_EMBEDDING_MODEL, embed_texts
 from app.db.pinecone import DENSE_MODEL, batches, get_index, make_document
+
+NAMESPACE_PREFIX = os.getenv("PINECONE_NAMESPACE_PREFIX", "")
+if not NAMESPACE_PREFIX.startswith("pc_sparse_v0_"):
+    raise ValueError("PINECONE_NAMESPACE_PREFIX must start with 'pc_sparse_v0_'")
 
 
 def _embed(texts, input_type="passage"):
@@ -51,8 +58,7 @@ def ranked_chunks(index, namespace, dense, sparse, n, document_id):
 
 
 def tenant_namespace(collection, tenant_id):
-    prefix = os.getenv("PINECONE_NAMESPACE_PREFIX", "")
-    return f"{prefix}{collection}_{tenant_id or 'default'}"
+    return f"{NAMESPACE_PREFIX}{collection}_{tenant_id or 'default'}"
 
 
 def store_document_chunks(chunks, file_name, document_id=None, tenant_id=None):

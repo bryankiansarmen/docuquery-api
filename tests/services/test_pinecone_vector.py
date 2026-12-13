@@ -1,0 +1,197 @@
+import json
+from threading import Barrier
+
+import httpx
+import pytest
+
+from app.db.pinecone import DocumentIndex, batches, encode, identifier, make_document
+from app.services import pinecone_vector
+from app.services.pinecone_vector import grouped_ranks, ranked_chunks, get_semantic_question_cache
+
+
+def document(rid="chunk"):
+    return make_document(rid, "leave policy", {"source": "handbook", "document_id": "d", "chunk_index": 0},
+                         [0.125] * 1024, {"indices": [1, 7], "values": [0.3, 0.7]})
+
+
+def test_rank_intersects_before_grouping_and_uses_zero_based_ranks():
+    dense = [{"_id": rid, "document_id": doc} for rid, doc in [("a", "1"), ("b", "1"), ("c", "2"), ("d", "3")]]
+    sparse = [dense[1], dense[0], dense[2]]
+    result = grouped_ranks(dense, sparse, 5)
+    assert [rid for rid, _ in result] == ["a", "c"]
+    assert result[0][1] == pytest.approx(-0.0165847)
+
+
+def test_upload_retry_only_embeds_and_writes_missing_chunks(mocker):
+    index = mocker.patch.object(pinecone_vector, "get_index").return_value
+    index.fetch.return_value = {"d-1": {"document_id": "d"}}
+    expected = document("d-0")
+    dense = mocker.patch.object(pinecone_vector, "embed_texts", return_value=[expected["embedding"]])
+    index.embed_sparse.return_value = [expected["sparse_embedding"]]
+    chunks = [{"index": 0, "text": "leave policy"}, {"index": 1, "text": "existing chunk"}]
+
+    assert pinecone_vector.store_document_chunks(chunks, "handbook", "d", "org")
+    index.fetch.assert_called_once_with("pc_sparse_v0_test_documents_org", ["d-0", "d-1"], ["document_id"])
+    dense.assert_called_once_with(["leave policy"], model="baai/bge-m3")
+    index.embed_sparse.assert_called_once_with(["leave policy"], "passage")
+    index.upsert.assert_called_once_with("pc_sparse_v0_test_documents_org", [expected])
+
+
+def test_upload_creates_a_namespace_on_first_write(mocker):
+    index = mocker.patch.object(pinecone_vector, "get_index").return_value
+    request = httpx.Request("POST", "https://example.invalid")
+    index.fetch.side_effect = httpx.HTTPStatusError(
+        "missing", request=request, response=httpx.Response(404, request=request)
+    )
+    expected = document("d-0")
+    mocker.patch.object(pinecone_vector, "embed_texts", return_value=[expected["embedding"]])
+    index.embed_sparse.return_value = [expected["sparse_embedding"]]
+
+    assert pinecone_vector.store_document_chunks(
+        [{"index": 0, "text": "leave policy"}], "handbook", "d", "org"
+    )
+    index.upsert.assert_called_once_with("pc_sparse_v0_test_documents_org", [expected])
+
+
+def test_upload_failure_is_reported(mocker):
+    index = mocker.patch.object(pinecone_vector, "get_index").return_value
+    index.fetch.side_effect = RuntimeError("boom")
+
+    assert not pinecone_vector.store_document_chunks(
+        [{"index": 0, "text": "leave policy"}], "handbook", "d", "org"
+    )
+
+
+def test_filtered_retrieval_returns_only_passage_text(mocker):
+    doc = document()
+    embed = mocker.patch.object(pinecone_vector, "_embed",
+                                return_value=[(doc["embedding"], doc["sparse_embedding"])])
+    index = mocker.patch.object(pinecone_vector, "get_index").return_value
+    index.search.return_value = [{"_id": "chunk", "document_id": "d"}]
+    index.fetch.return_value = {"chunk": doc}
+
+    assert pinecone_vector.search_document_chunks("leave?", "org", 1, "d") == ["leave policy"]
+    embed.assert_called_once_with(["leave?"], "query")
+    index.fetch.assert_called_once_with("pc_sparse_v0_test_documents_org", ["chunk"], ["text", "document_id"])
+    index.fetch.return_value = {"chunk": {**doc, "document_id": "another-document"}}
+    assert pinecone_vector.search_document_chunks("leave?", "org", 1, "d") == []
+
+
+def test_search_failure_returns_no_chunks(mocker):
+    mocker.patch.object(pinecone_vector, "_embed", side_effect=ValueError("bad embedding"))
+
+    assert pinecone_vector.search_document_chunks("leave?", "org") == []
+
+
+def test_document_round_trip_and_lossless_limits():
+    doc = document()
+    assert json.loads(encode(doc)) == doc
+    with pytest.raises(ValueError):
+        make_document("id", "x" * 41000, {}, doc["embedding"], doc["sparse_embedding"])
+    with pytest.raises(ValueError):
+        make_document("id", "", {"nested": {"x": 1}}, doc["embedding"], doc["sparse_embedding"])
+    with pytest.raises(ValueError):
+        make_document("id", "text", {"embedding": [1]}, doc["embedding"], doc["sparse_embedding"])
+    with pytest.raises(ValueError):
+        make_document("id", "text", {}, [0.1], doc["sparse_embedding"])
+
+
+@pytest.mark.parametrize("value", ["", "café", "a\0b", "x" * 513])
+def test_identifier_rejects_invalid_records_and_namespaces(value):
+    with pytest.raises(ValueError):
+        identifier(value)
+
+
+def test_batches_split_at_the_record_limit():
+    docs = [{"x": "a"} for _ in range(1001)]
+
+    assert [len(batch) for batch in batches(docs)] == [1000, 1]
+    with pytest.raises(ValueError):
+        list(batches([{"x": "a" * 2_000_000}]))
+
+
+def test_hosted_inference_uses_control_plane_and_preserves_coordinate_weights(monkeypatch):
+    model = "pinecone-sparse-english-v0"
+    def reply(request):
+        assert str(request.url) == "https://api.pinecone.io/embed"
+        assert request.headers["Api-Key"] == "fixture"
+        assert request.headers["X-Pinecone-Api-Version"] == "2025-10"
+        body = json.loads(request.content)
+        assert body["model"] == model and body["parameters"]["input_type"] == "query"
+        assert body["inputs"] == [{"text": "leave?"}]
+        return httpx.Response(200, json={"model": model, "data": [
+            {"sparse_indices": [7, 1], "sparse_values": [0.7, 0.3]}]})
+
+    monkeypatch.setenv("PINECONE_API_KEY", "fixture")
+    monkeypatch.setenv("PINECONE_INDEX_HOST", "test.svc.use1.pinecone.io")
+    index = DocumentIndex()
+    headers = index.http.headers
+    index.http.close()
+    with httpx.Client(base_url=f"https://{index.host}", headers=headers, transport=httpx.MockTransport(reply)) as http:
+        index.http = http
+        assert index.embed_sparse(["leave?"], "query") == [{"indices": [1, 7], "values": [0.3, 0.7]}]
+
+
+def test_rest_search_and_fetch_use_the_same_tenant_and_document(monkeypatch):
+    searches_started = Barrier(2, timeout=5)
+    def reply(request):
+        assert request.url.path.startswith("/namespaces/documents_org1/documents/")
+        body = json.loads(request.content)
+        if request.url.path.endswith("/search"):
+            searches_started.wait()
+            assert body["filter"] == {"document_id": {"$eq": "d"}}
+            assert body["top_k"] == 200
+            clause = body["score_by"][0]
+            if clause["type"] == "sparse_vector":
+                assert clause["sparse_values"] == {"indices": [1, 7], "values": [0.3, 0.7]}
+            else:
+                assert clause["values"] == [0.125] * 1024
+            return httpx.Response(200, json={"matches": [{"_id": "chunk", "_score": 1, "document_id": "d"}]})
+        assert body["ids"] == ["chunk"]
+        return httpx.Response(200, json={"documents": {"chunk": document()}})
+
+    monkeypatch.setenv("PINECONE_API_KEY", "fixture")
+    monkeypatch.setenv("PINECONE_INDEX_HOST", "test.svc.use1.pinecone.io")
+    index = DocumentIndex()
+    index.http.close()
+    with httpx.Client(base_url="https://test.svc.use1.pinecone.io", transport=httpx.MockTransport(reply)) as http:
+        index.http = http
+        doc = document()
+        hits = ranked_chunks(index, "documents_org1", doc["embedding"], doc["sparse_embedding"], 5, "d")
+    assert [r["text"] for r in hits] == ["leave policy"]
+
+
+def test_cache_threshold_and_filename_filter(mocker):
+    mocker.patch("app.services.pinecone_vector.embed_texts", return_value=[[0.5] * 1024])
+    index = mocker.patch("app.services.pinecone_vector.get_index").return_value
+    hit = {"_score": 0.7, "text": "answer", "question": "old", "source": "file"}
+    index.search.return_value = [hit]
+    assert get_semantic_question_cache("new", "file", "org") is None
+    hit["_score"] = 0.71
+    assert get_semantic_question_cache("new", "file", "org")["answer"] == "answer"
+    assert index.search.call_args.args[0] == "pc_sparse_v0_test_semantic_cache_org"
+    assert index.search.call_args.args[4] == {"source": {"$eq": "file"}}
+
+
+def test_semantic_cache_write_uses_the_tenant_namespace(mocker):
+    index = mocker.patch.object(pinecone_vector, "get_index").return_value
+    mocker.patch.object(pinecone_vector, "embed_texts", return_value=[[0.1] * 1024])
+    index.embed_sparse.return_value = [{"indices": [1], "values": [0.5]}]
+
+    pinecone_vector.save_semantic_question_cache("question", "answer", "file.pdf", "org")
+
+    namespace, docs = index.upsert.call_args.args
+    assert namespace == "pc_sparse_v0_test_semantic_cache_org"
+    assert docs[0]["text"] == "answer"
+    assert docs[0]["question"] == "question"
+    assert docs[0]["source"] == "file.pdf"
+
+
+def test_worker_and_ask_share_the_pinecone_adapter():
+    from app import worker
+    from app.routes import ask
+
+    assert worker.store_document_chunks is pinecone_vector.store_document_chunks
+    assert ask.search_document_chunks is pinecone_vector.search_document_chunks
+    assert ask.get_semantic_question_cache is pinecone_vector.get_semantic_question_cache
+    assert ask.save_semantic_question_cache is pinecone_vector.save_semantic_question_cache

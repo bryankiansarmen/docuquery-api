@@ -1,8 +1,8 @@
 from unittest.mock import MagicMock
 from app.services.pdf import chunk_text, extract_text_from_pdf, MAX_CHUNK_BYTES
 
-def test_max_chunk_bytes_within_chroma_limit():
-    assert MAX_CHUNK_BYTES <= 16384
+def test_max_chunk_bytes_within_store_limit():
+    assert MAX_CHUNK_BYTES <= 40_000
 
 def test_chunk_text_small_text():
     text = "hello world"

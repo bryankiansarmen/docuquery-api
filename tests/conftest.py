@@ -6,18 +6,12 @@ import os
 import sys
 
 os.environ["APP_API_KEY"] = "test-api-key"
-os.environ["VECTOR_BACKEND"] = "chroma"
+os.environ["PINECONE_NAMESPACE_PREFIX"] = "pc_sparse_v0_test_"
 os.environ["OPENROUTER_API_KEY"] = "test-openrouter-key"
 os.environ["OPENROUTER_CHAT_MODEL"] = "deepseek/deepseek-chat"
 os.environ["OPENROUTER_EMBEDDING_MODEL"] = "baai/bge-m3"
 
 sys.modules['redis'] = MagicMock()
-sys.modules['chromadb'] = MagicMock()
-sys.modules['chromadb.utils'] = MagicMock()
-sys.modules['chromadb.utils.embedding_functions'] = MagicMock()
-sys.modules['chromadb.execution'] = MagicMock()
-sys.modules['chromadb.execution.expression'] = MagicMock()
-sys.modules['chromadb.execution.expression.operator'] = MagicMock()
 sys.modules['motor'] = MagicMock()
 sys.modules['motor.motor_asyncio'] = MagicMock()
 
@@ -42,21 +36,6 @@ def mock_redis(mocker):
     mocker.patch("app.services.stream.redis_client", mock_redis_client)
     
     return mock_redis_client
-
-@pytest.fixture(autouse=True, scope="function")
-def mock_chroma(mocker):
-    mock_chroma_client = MagicMock()
-    mock_doc_comp = MagicMock()
-    mock_sem_comp = MagicMock()
-    
-    mocker.patch("app.services.chroma_vector.document_collection", mock_doc_comp)
-    mocker.patch("app.services.chroma_vector.semantic_cache_collection", mock_sem_comp)
-    
-    return {
-        "client": mock_chroma_client,
-        "docs": mock_doc_comp,
-        "semantic": mock_sem_comp
-    }
 
 @pytest.fixture(autouse=True, scope="function")
 def mock_mongo(mocker):

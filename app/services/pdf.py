@@ -1,7 +1,7 @@
 import pymupdf
 
-# Chroma Cloud limits each record's document payload to 16 KiB (16384 bytes).
-# We chunk well under this limit to leave headroom for the embedded source text.
+# Pinecone limits each record's metadata payload to 40 KB. We chunk well under
+# that limit to leave headroom for the source text and chunk metadata.
 MAX_CHUNK_BYTES = 16000
 DEFAULT_OVERLAP_LINES = 2
 
@@ -65,7 +65,7 @@ def chunk_text(
     max_bytes: int = MAX_CHUNK_BYTES,
     overlap_lines: int = DEFAULT_OVERLAP_LINES,
 ) -> list[dict]:
-    """Line-based chunking respecting Chroma Cloud's 16 KiB document limit.
+    """Line-based chunking respecting the vector store's record size limit.
 
     Lines are accumulated into chunks of, at most, ``max_bytes`` bytes. Chunks
     that would otherwise fall on a sequence boundary carry an overlap of the

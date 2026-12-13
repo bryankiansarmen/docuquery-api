@@ -12,7 +12,6 @@ import httpx
 
 DIMENSION = 1024
 DENSE_MODEL = "baai/bge-m3"
-SPARSE_MODEL = "prithivida/Splade_PP_en_v1"
 HOSTED_SPARSE_MODEL = "pinecone-sparse-english-v0"
 API_VERSION = "2026-07"
 
@@ -78,14 +77,12 @@ class DocumentIndex:
         if not re.fullmatch(r"[a-z0-9.-]+\.svc\.[a-z0-9.-]+\.pinecone\.io", host):
             raise ValueError("Expected a managed Pinecone index host")
         self.host = host
-        self.last_write_lsn = {}
-        self.last_search_lsn = {}
         self.http = httpx.Client(base_url=f"https://{host}", timeout=45,
                                  headers={"Api-Key": os.environ["PINECONE_API_KEY"],
                                           "X-Pinecone-Api-Version": API_VERSION,
                                           "Content-Type": "application/json"})
 
-    def request(self, path, body, *, headers_out=None, headers=None):
+    def request(self, path, body, *, headers=None):
         payload = encode(body)
         for attempt in range(4):
             try:
@@ -96,8 +93,6 @@ class DocumentIndex:
             else:
                 if response.status_code not in (429, 500, 502, 503, 504) or attempt == 3:
                     response.raise_for_status()
-                    if headers_out is not None:
-                        headers_out.update(response.headers)
                     return response.json()
             time.sleep(2**attempt + random.random())
 
@@ -119,17 +114,14 @@ class DocumentIndex:
             vectors.append({"indices": [i for i, _ in pairs], "values": [v for _, v in pairs]})
         return vectors
 
-    def documents(self, namespace, operation, body, *, headers_out=None):
+    def documents(self, namespace, operation, body):
         ns = quote(identifier(namespace), safe="")
-        return self.request(f"/namespaces/{ns}/documents/{operation}", body, headers_out=headers_out)
+        return self.request(f"/namespaces/{ns}/documents/{operation}", body)
 
     def upsert(self, namespace, docs):
-        headers = {}
-        reply = self.documents(namespace, "upsert", {"documents": docs}, headers_out=headers)
+        reply = self.documents(namespace, "upsert", {"documents": docs})
         if reply["upserted_count"] != len(docs):
             raise RuntimeError("Incomplete upsert acknowledgement")
-        if "x-pinecone-request-lsn" in headers:
-            self.last_write_lsn[namespace] = int(headers["x-pinecone-request-lsn"])
 
     def search(self, namespace, field, vector, limit, where, fields):
         if field == "embedding":
@@ -140,11 +132,7 @@ class DocumentIndex:
         body = {"top_k": limit, "score_by": [scoring], "include_fields": fields}
         if where:
             body["filter"] = where
-        headers = {}
-        result = self.documents(namespace, "search", body, headers_out=headers)
-        if "x-pinecone-max-indexed-lsn" in headers:
-            self.last_search_lsn[namespace] = int(headers["x-pinecone-max-indexed-lsn"])
-        return result["matches"]
+        return self.documents(namespace, "search", body)["matches"]
 
     def fetch(self, namespace, ids, fields=None):
         body = {"ids": ids}
