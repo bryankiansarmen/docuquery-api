@@ -1,20 +1,24 @@
+from loguru import logger
+
 from app.db.mongo import chat_history_collection
 from datetime import datetime, timezone
 
-async def list_chat_sessions(document_id: str, limit: int = 50) -> list[dict]:
-    """List distinct chat sessions for a document, newest first."""
+async def list_chat_sessions(document_id: str, tenant_id: str, limit: int = 50) -> list[dict]:
+    """List distinct chat sessions for a tenant document, newest first."""
     if chat_history_collection is None:
         return []
 
     pipeline = [
-        {"$match": {"document_id": document_id}},
-        {"$sort": {"timestamp": -1}},
+        {"$match": {"tenant_id": tenant_id, "document_id": document_id}},
+        # Oldest first so the title is the question that opened the session.
+        {"$sort": {"timestamp": 1}},
         {
             "$group": {
                 "_id": "$session_id",
                 "title": {"$first": "$question"},
-                "message_count": {"$sum": 1},
-                "updated_at": {"$first": "$timestamp"},
+                # Each stored turn holds a question and an answer.
+                "message_count": {"$sum": 2},
+                "updated_at": {"$last": "$timestamp"},
             }
         },
         {"$sort": {"updated_at": -1}},
@@ -42,13 +46,13 @@ async def list_chat_sessions(document_id: str, limit: int = 50) -> list[dict]:
     ]
 
 
-async def get_session_messages(document_id: str, session_id: str) -> list[dict]:
-    """Return the full question/answer sequence for a session, oldest first."""
+async def get_session_messages(document_id: str, tenant_id: str, session_id: str) -> list[dict]:
+    """Return the full question/answer sequence for a tenant session, oldest first."""
     if chat_history_collection is None:
         return []
 
     cursor = chat_history_collection.find(
-        {"document_id": document_id, "session_id": session_id},
+        {"tenant_id": tenant_id, "document_id": document_id, "session_id": session_id},
         sort=[("timestamp", 1)],
     )
     turns = await cursor.to_list(length=None)
@@ -62,17 +66,32 @@ async def get_session_messages(document_id: str, session_id: str) -> list[dict]:
     return messages
 
 
-async def get_chat_history(document_id: str, session_id: str, limit: int = 10):
+async def get_chat_history(document_id: str, tenant_id: str, session_id: str, limit: int = 10):
+    if chat_history_collection is None:
+        logger.warning("MongoDB unavailable, skipping chat history retrieval")
+        return []
+
     cursor = chat_history_collection.find(
-        {"document_id": document_id, "session_id": session_id},
+        {"tenant_id": tenant_id, "document_id": document_id, "session_id": session_id},
         sort=[("timestamp", -1)],
         limit=limit
     )
     turns = await cursor.to_list(length=limit)
     return list(reversed(turns))
 
-async def save_chat_turn(document_id: str, session_id: str, question: str, answer: str):
+async def save_chat_turn(
+    document_id: str,
+    tenant_id: str,
+    session_id: str,
+    question: str,
+    answer: str,
+):
+    if chat_history_collection is None:
+        logger.warning("MongoDB unavailable, skipping chat history save")
+        return
+
     await chat_history_collection.insert_one({
+        "tenant_id": tenant_id,
         "document_id": document_id,
         "session_id": session_id,
         "question": question,

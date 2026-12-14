@@ -140,6 +140,17 @@ class DocumentIndex:
             body["include_fields"] = fields
         return self.documents(namespace, "fetch", body)["documents"]
 
+    def delete(self, namespace, *, ids=None, filter=None, delete_all=False):
+        if ids is not None:
+            body = {"ids": ids}
+        elif filter is not None:
+            body = {"filter": filter}
+        elif delete_all:
+            body = {"delete_all": True}
+        else:
+            raise ValueError("Provide ids, filter, or delete_all")
+        return self.documents(namespace, "delete", body)
+
 
 @lru_cache(maxsize=1)
 def get_index():

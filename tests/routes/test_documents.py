@@ -9,6 +9,7 @@ def test_list_documents(client, mocker, mock_mongo):
         {"document_id": "doc1", "file_name": "test1.pdf"}
     ])
     mock_mongo["document"].find.return_value = mock_cursor
+    mock_mongo["document"].count_documents = AsyncMock(return_value=12)
 
     response = client.get("/documents", headers={"X-API-Key": "test-api-key"})
 
@@ -17,6 +18,7 @@ def test_list_documents(client, mocker, mock_mongo):
     assert "documents" in data
     assert len(data["documents"]) == 1
     assert data["documents"][0]["document_id"] == "doc1"
+    assert data["total"] == 12
 
 def test_get_document_success(client, mocker, mock_mongo):
     mock_mongo["document"].find_one.return_value = {"document_id": "doc123", "file_name": "test.pdf"}

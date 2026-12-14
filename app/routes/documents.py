@@ -1,5 +1,9 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
-from app.services.document import get_all_document_metadata, get_document_metadata
+from app.services.document import (
+    count_documents,
+    get_all_document_metadata,
+    get_document_metadata,
+)
 from app.dependencies import verify_api_key, get_tenant_id
 from app.rate_limit import rate_limit
 
@@ -12,7 +16,8 @@ async def list_documents(
     offset: int = Query(0, ge=0),
 ):
     documents = await get_all_document_metadata(tenant_id=tenant_id, limit=limit, offset=offset)
-    return {"documents": documents, "total": len(documents)}
+    total = await count_documents(tenant_id=tenant_id)
+    return {"documents": documents, "total": total}
 
 @router.get("/documents/{document_id}", dependencies=[Depends(verify_api_key), Depends(rate_limit(60, 60))])
 async def get_document(document_id: str, tenant_id: str = Depends(get_tenant_id)):

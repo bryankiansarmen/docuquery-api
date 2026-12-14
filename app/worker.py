@@ -17,7 +17,19 @@ from app.models.schemas import DocumentMetadata, JobStatus
 
 MAX_ATTEMPTS = int(os.getenv("WORKER_MAX_ATTEMPTS", "3"))
 WORKER_CONCURRENCY = int(os.getenv("WORKER_CONCURRENCY", "2"))
-PENDING_RECLAIM_MIN_IDLE_MS = 30000
+# A job may legitimately run for minutes. Reclaim only messages that have been
+# idle long enough to be abandoned, and retry the scan periodically.
+PENDING_RECLAIM_MIN_IDLE_MS = int(os.getenv("PENDING_RECLAIM_MIN_IDLE_MS", "900000"))
+RECLAIM_INTERVAL_SECONDS = int(os.getenv("WORKER_RECLAIM_INTERVAL_SECONDS", "60"))
+
+
+def _acknowledge(message_id: str) -> None:
+    """Remove a finished entry from the pending list *and* from the stream."""
+    try:
+        redis_client.xack(STREAM_KEY, CONSUMER_GROUP, message_id)
+        redis_client.xdel(STREAM_KEY, message_id)
+    except Exception as error:
+        logger.warning(f"Could not acknowledge job {message_id}: {error}")
 
 
 def process_job(message_id: str, data: dict) -> bool:
@@ -27,7 +39,7 @@ def process_job(message_id: str, data: dict) -> bool:
     tenant_id = data.get("tenant_id", "default")
 
     logger.info(f"Processing job {job_id} for {file_name}")
-    save_job_status(job_id, JobStatus.processing)
+    save_job_status(job_id, JobStatus.processing, tenant_id=tenant_id)
 
     last_error: Exception | None = None
     for attempt in range(1, MAX_ATTEMPTS + 1):
@@ -56,9 +68,11 @@ def process_job(message_id: str, data: dict) -> bool:
             # Persist to Redis too so de-dup + active-document recovery survive restarts.
             save_redis_metadata(document_id, metadata.model_dump(), tenant_id)
 
-            save_job_status(job_id, JobStatus.completed, f"Processed {len(chunks)} chunks")
+            save_job_status(
+                job_id, JobStatus.completed, f"Processed {len(chunks)} chunks", tenant_id
+            )
             logger.info(f"Job {job_id} completed")
-            redis_client.xack(STREAM_KEY, CONSUMER_GROUP, message_id)
+            _acknowledge(message_id)
             return True
         except Exception as e:
             last_error = e
@@ -66,34 +80,55 @@ def process_job(message_id: str, data: dict) -> bool:
             if attempt < MAX_ATTEMPTS:
                 time.sleep(2 ** attempt)
 
-    save_job_status(job_id, JobStatus.failed, str(last_error))
-    redis_client.xack(STREAM_KEY, CONSUMER_GROUP, message_id)
+    save_job_status(job_id, JobStatus.failed, str(last_error), tenant_id)
+    _acknowledge(message_id)
     logger.error(f"Job {job_id} permanently failed: {last_error}")
     return False
 
 
-def reclaim_pending():
-    """Reclaim messages left pending by a previous (crashed) worker."""
+def reclaim_pending() -> list[tuple[str, dict]]:
+    """Claim messages left pending by a previous (crashed) worker.
+
+    Returns the claimed entries so the caller can submit them to its executor.
+    The scan pages through the pending list instead of stopping at the first
+    100 entries.
+    """
     if not redis_client:
-        return
+        return []
     try:
-        pending = redis_client.xpending_range(
-            STREAM_KEY, CONSUMER_GROUP, min="-", max="+", count=100
-        )
-        # redis-py exposes the pending entry id as ``message_id``.
-        pending_ids = [entry["message_id"] for entry in pending]
+        pending_ids = []
+        start = "-"
+        while True:
+            page = redis_client.xpending_range(
+                STREAM_KEY, CONSUMER_GROUP, min=start, max="+", count=100
+            )
+            if not page:
+                break
+            # redis-py exposes the pending entry id as ``message_id``. Skip
+            # entries this same consumer is still working on: they are live
+            # jobs, not abandoned ones left by a crashed process.
+            pending_ids.extend(
+                entry["message_id"]
+                for entry in page
+                if entry.get("consumer") != CONSUMER_NAME
+            )
+            if len(page) < 100:
+                break
+            # Page from the last row of the raw page, not the filtered list,
+            # which can be empty when every row belongs to this consumer.
+            start = f"({page[-1]['message_id']}"
+
         if not pending_ids:
-            return
+            return []
         claimed = redis_client.xclaim(
             STREAM_KEY, CONSUMER_GROUP, CONSUMER_NAME,
             PENDING_RECLAIM_MIN_IDLE_MS, pending_ids,
         )
-        for entry in claimed:
-            message_id, fields = entry[0], entry[1]
-            process_job(message_id, fields)
         logger.info(f"Reclaimed {len(claimed)} idle pending jobs")
+        return [(entry[0], entry[1]) for entry in claimed]
     except Exception as e:
         logger.warning(f"Could not reclaim pending jobs: {e}")
+        return []
 
 
 def run_worker(stop_event: threading.Event = None):
@@ -103,22 +138,35 @@ def run_worker(stop_event: threading.Event = None):
 
     logger.info("Worker started, waiting for jobs...")
     create_consumer_group()
-    reclaim_pending()
 
     with ThreadPoolExecutor(max_workers=WORKER_CONCURRENCY) as executor:
         futures = []
+        last_reclaim = 0.0
         while not (stop_event and stop_event.is_set()):
             try:
+                futures = [f for f in futures if not f.done()]
+
+                now = time.monotonic()
+                if now - last_reclaim >= RECLAIM_INTERVAL_SECONDS:
+                    for message_id, data in reclaim_pending():
+                        futures.append(executor.submit(process_job, message_id, data))
+                    last_reclaim = now
+
+                free_slots = WORKER_CONCURRENCY - len(futures)
+                if free_slots <= 0:
+                    # Do not read more payloads than the executor can hold.
+                    time.sleep(0.1)
+                    continue
+
                 messages = redis_client.xreadgroup(
                     groupname=CONSUMER_GROUP,
                     consumername=CONSUMER_NAME,
                     streams={STREAM_KEY: ">"},
-                    count=WORKER_CONCURRENCY,
+                    count=free_slots,
                     block=5000,
                 )
 
                 if not messages:
-                    futures = [f for f in futures if not f.done()]
                     # Avoid a tight spin while idle.
                     time.sleep(0.2 if not futures else 0.1)
                     continue
@@ -126,7 +174,6 @@ def run_worker(stop_event: threading.Event = None):
                 for _stream, entries in messages:
                     for message_id, data in entries:
                         futures.append(executor.submit(process_job, message_id, data))
-                futures = [f for f in futures if not f.done()]
             except Exception as e:
                 logger.error(f"Worker error: {e}")
                 time.sleep(2)

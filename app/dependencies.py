@@ -1,7 +1,6 @@
 import json, os, hmac
 from fastapi import Request, Security, HTTPException, Header
 from fastapi.security import APIKeyHeader
-from loguru import logger
 
 APP_API_KEY = os.getenv("APP_API_KEY")
 APP_API_KEYS = os.getenv("APP_API_KEYS")
@@ -10,11 +9,17 @@ APP_API_KEYS = os.getenv("APP_API_KEYS")
 # X-API-Key identifies the tenant and self-declared tenant headers are ignored,
 # turning tenant sharding into an actual auth boundary.
 _tenant_api_keys = {}
+_tenant_keys_configured = bool(APP_API_KEYS)
 if APP_API_KEYS:
     try:
-        _tenant_api_keys = json.loads(APP_API_KEYS)
+        parsed = json.loads(APP_API_KEYS)
     except Exception as e:
-        logger.error(f"Invalid APP_API_KEYS JSON: {e}")
+        raise RuntimeError("APP_API_KEYS must be valid JSON") from e
+    if not isinstance(parsed, dict) or not all(
+        isinstance(tenant, str) and isinstance(key, str) for tenant, key in parsed.items()
+    ):
+        raise RuntimeError("APP_API_KEYS must be a JSON object of tenant_id: api_key strings")
+    _tenant_api_keys = parsed
 
 API_KEY_HEADER = APIKeyHeader(name="X-API-Key", auto_error=False)
 
@@ -22,7 +27,7 @@ API_KEY_HEADER = APIKeyHeader(name="X-API-Key", auto_error=False)
 def _secure_equal(a, b) -> bool:
     if not isinstance(a, str) or not isinstance(b, str):
         return False
-    return hmac.compare_digest(a, b)
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
 def _resolve_tenant(api_key: str | None) -> str | None:
@@ -58,7 +63,7 @@ async def get_tenant_id(
     back to the ``default`` tenant and return empty results.
     """
     key = request.headers.get("X-API-Key") or ""
-    if _tenant_api_keys:
+    if _tenant_keys_configured:
         tenant = _resolve_tenant(key)
         if tenant is None:
             raise HTTPException(status_code=403, detail="Invalid API key")

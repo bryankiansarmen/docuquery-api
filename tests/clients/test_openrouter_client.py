@@ -1,7 +1,7 @@
 from unittest.mock import MagicMock
 
 from app.clients import openrouter as or_mod
-from app.clients.openrouter import chat, embed_texts
+from app.clients.openrouter import embed_texts
 
 
 def _fake_embed_client(indexes, mocker):
@@ -37,29 +37,3 @@ def test_embed_texts_uses_embedding_model(mocker):
     _, kwargs = mock_client.embeddings.create.call_args
     assert kwargs["model"] == or_mod.OPENROUTER_EMBEDDING_MODEL
     assert kwargs["input"] == ["a"]
-
-
-def test_chat_returns_message_content(mocker):
-    mock_completion = MagicMock()
-    mock_completion.choices[0].message.content = "Hello from OpenRouter"
-    mock_client = MagicMock()
-    mock_client.chat.completions.create.return_value = mock_completion
-    mocker.patch.object(or_mod, "openrouter_client", mock_client)
-
-    answer = chat([{"role": "user", "content": "hi"}])
-
-    assert answer == "Hello from OpenRouter"
-    mock_client.chat.completions.create.assert_called_once()
-
-
-def test_chat_uses_chat_model(mocker):
-    mock_completion = MagicMock()
-    mock_completion.choices[0].message.content = "ok"
-    mock_client = MagicMock()
-    mock_client.chat.completions.create.return_value = mock_completion
-    mocker.patch.object(or_mod, "openrouter_client", mock_client)
-
-    chat([{"role": "user", "content": "hi"}])
-
-    _, kwargs = mock_client.chat.completions.create.call_args
-    assert kwargs["model"] == or_mod.OPENROUTER_CHAT_MODEL

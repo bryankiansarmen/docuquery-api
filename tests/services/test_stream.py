@@ -25,6 +25,12 @@ def test_publish_upload_job(mock_redis):
     assert status_args[0] == f"job:{job_id}"
     assert json.loads(status_args[2])["status"] == "pending"
 
+def test_publish_upload_job_records_tenant(mock_redis):
+    job_id = publish_upload_job("doc", "test.pdf", b"%PDF", "org-1")
+
+    status_args = mock_redis.setex.call_args[0]
+    assert json.loads(status_args[2])["tenant_id"] == "org-1"
+
 def test_create_consumer_group_new(mock_redis):
     create_consumer_group()
     mock_redis.xgroup_create.assert_called_once_with(STREAM_KEY, CONSUMER_GROUP, id="0", mkstream=True)

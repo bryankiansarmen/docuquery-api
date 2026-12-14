@@ -1,5 +1,6 @@
 import hashlib
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
@@ -15,6 +16,12 @@ NAMESPACE_PREFIX = os.getenv("PINECONE_NAMESPACE_PREFIX", "")
 if not NAMESPACE_PREFIX.startswith("pc_sparse_v0_"):
     raise ValueError("PINECONE_NAMESPACE_PREFIX must start with 'pc_sparse_v0_'")
 
+SEMANTIC_CACHE_TTL_SECONDS = int(os.getenv("SEMANTIC_CACHE_TTL_SECONDS", str(30 * 86400)))
+
+
+class VectorSearchError(RuntimeError):
+    """Raised when the vector store cannot answer a search request."""
+
 
 def _embed(texts, input_type="passage"):
     if OPENROUTER_EMBEDDING_MODEL != DENSE_MODEL:
@@ -26,16 +33,29 @@ def _embed(texts, input_type="passage"):
     return list(zip(dense, sparse, strict=True))
 
 
-def grouped_ranks(dense_hits, sparse_hits, n):
+def grouped_ranks(dense_hits, sparse_hits, n, dedupe=True):
+    dense_ranks = {row["_id"]: i for i, row in enumerate(dense_hits)}
     sparse_ranks = {row["_id"]: i for i, row in enumerate(sparse_hits)}
+    document_ids = {row["_id"]: row["document_id"] for row in dense_hits}
+    document_ids.update({row["_id"]: row["document_id"] for row in sparse_hits})
+    # A hit found by only one retriever still counts. Give the missing side the
+    # worst observed rank instead of dropping the hit, otherwise a relevant
+    # chunk outside the other retriever's top-N silently disappears.
+    worst_rank = max(len(dense_hits), len(sparse_hits))
     ranked = []
-    for i, hit in enumerate(dense_hits):
-        if hit["_id"] in sparse_ranks:
-            score = -(0.7 / (60 + i) + 0.3 / (60 + sparse_ranks[hit["_id"]]))
-            ranked.append((score, hit["_id"], hit["document_id"]))
+    for record_id in set(dense_ranks) | set(sparse_ranks):
+        score = -(
+            0.7 / (60 + dense_ranks.get(record_id, worst_rank))
+            + 0.3 / (60 + sparse_ranks.get(record_id, worst_rank))
+        )
+        ranked.append((score, record_id, document_ids[record_id]))
+    ordered = sorted(ranked)
+    if not dedupe:
+        return [(record_id, score) for score, record_id, _ in ordered[:n]]
+
     selected = []
     seen = set()
-    for score, record_id, doc_id in sorted(ranked):
+    for score, record_id, doc_id in ordered:
         if doc_id not in seen:
             selected.append((record_id, score))
             seen.add(doc_id)
@@ -48,7 +68,9 @@ def ranked_chunks(index, namespace, dense, sparse, n, document_id):
         dense_request = worker.submit(index.search, namespace, "embedding", dense, 200, where, ["document_id"])
         sparse_hits = index.search(namespace, "sparse_embedding", sparse, 200, where, ["document_id"])
         dense_hits = dense_request.result()
-    ranked = grouped_ranks(dense_hits, sparse_hits, n)
+    # A document-scoped search already has one document, so per-document
+    # grouping would collapse every result to a single chunk.
+    ranked = grouped_ranks(dense_hits, sparse_hits, n, dedupe=not document_id)
     if not ranked:
         return []
     docs = index.fetch(namespace, [rid for rid, _ in ranked], ["text", "document_id"])
@@ -99,30 +121,72 @@ def search_document_chunks(question, tenant_id=None, n=5, document_id=None):
         return [row["text"] for row in rows]
     except Exception as error:
         logger.error("Pinecone search failed ({})", type(error).__name__)
-        return []
+        raise VectorSearchError("Document search is temporarily unavailable") from error
 
 
-def get_semantic_question_cache(question, file_name, tenant_id=None, threshold=0.3):
+def get_semantic_question_cache(question, document_id, tenant_id=None, threshold=0.3):
     try:
         if OPENROUTER_EMBEDDING_MODEL != DENSE_MODEL:
             raise ValueError("Configured dense model differs from the verified index")
         dense = embed_texts([question], model=DENSE_MODEL)[0]
-        hits = get_index().search(tenant_namespace("semantic_cache", tenant_id), "embedding", dense,
-                                  1, {"source": {"$eq": file_name}}, ["source", "question", "text"])
-        if hits and hits[0]["_score"] > 1 - threshold:
-            hit = hits[0]
-            return {"answer": hit["text"], "metadata": {"source": hit["source"], "question": hit["question"]}}
-        return None
+        cutoff = int(time.time()) - SEMANTIC_CACHE_TTL_SECONDS
+        hits = get_index().search(
+            tenant_namespace("semantic_cache", tenant_id),
+            "embedding",
+            dense,
+            1,
+            {"$and": [
+                {"document_id": {"$eq": document_id}},
+                {"created_at": {"$gte": cutoff}},
+            ]},
+            ["document_id", "source", "question", "text", "created_at"],
+        )
+        if not hits or hits[0]["_score"] <= 1 - threshold:
+            return None
+        hit = hits[0]
+        created_at = hit.get("created_at")
+        if created_at is not None and time.time() - created_at > SEMANTIC_CACHE_TTL_SECONDS:
+            return None
+        return {"answer": hit["text"], "metadata": {"source": hit["source"], "question": hit["question"]}}
     except Exception as error:
         logger.error("Pinecone semantic lookup failed ({})", type(error).__name__)
         return None
 
 
-def save_semantic_question_cache(question, answer, file_name, tenant_id=None):
+def save_semantic_question_cache(question, answer, file_name, document_id, tenant_id=None):
     try:
-        cache_id = hashlib.sha256(f"{question}{file_name}{tenant_id or ''}".encode()).hexdigest()
-        dense, sparse = _embed([answer])[0]
-        doc = make_document(cache_id, answer, {"question": question, "source": file_name}, dense, sparse)
-        get_index().upsert(tenant_namespace("semantic_cache", tenant_id), [doc])
+        cache_id = hashlib.sha256(f"{question}{document_id}{tenant_id or ''}".encode()).hexdigest()
+        # Match questions against questions. The answer stays in ``text`` (what
+        # the cache returns); the vector is built from the question that
+        # produced it, so a paraphrase can find it later.
+        dense, sparse = _embed([question])[0]
+        doc = make_document(
+            cache_id,
+            answer,
+            {
+                "question": question,
+                "source": file_name,
+                "document_id": document_id,
+                "created_at": int(time.time()),
+            },
+            dense,
+            sparse,
+        )
+        index = get_index()
+        namespace = tenant_namespace("semantic_cache", tenant_id)
+        cutoff = int(time.time()) - SEMANTIC_CACHE_TTL_SECONDS
+        # Pinecone has no native TTL, so drop this document's expired entries
+        # as new ones are written. Best effort: a failed purge must not block
+        # caching the new answer.
+        try:
+            index.delete(namespace, filter={
+                "$and": [
+                    {"document_id": {"$eq": document_id}},
+                    {"created_at": {"$lt": cutoff}},
+                ]
+            })
+        except Exception as error:
+            logger.warning("Pinecone semantic purge failed ({})", type(error).__name__)
+        index.upsert(namespace, [doc])
     except Exception as error:
         logger.error("Pinecone semantic write failed ({})", type(error).__name__)

@@ -14,12 +14,29 @@ def document(rid="chunk"):
                          [0.125] * 1024, {"indices": [1, 7], "values": [0.3, 0.7]})
 
 
-def test_rank_intersects_before_grouping_and_uses_zero_based_ranks():
+def test_rank_fuses_both_retrievers_and_uses_zero_based_ranks():
     dense = [{"_id": rid, "document_id": doc} for rid, doc in [("a", "1"), ("b", "1"), ("c", "2"), ("d", "3")]]
     sparse = [dense[1], dense[0], dense[2]]
     result = grouped_ranks(dense, sparse, 5)
-    assert [rid for rid, _ in result] == ["a", "c"]
+    # "d" is dense-only but must still be returned.
+    assert [rid for rid, _ in result] == ["a", "c", "d"]
     assert result[0][1] == pytest.approx(-0.0165847)
+
+
+def test_rank_keeps_dense_hits_when_sparse_returns_nothing():
+    dense = [{"_id": "a", "document_id": "1"}, {"_id": "b", "document_id": "2"}]
+
+    result = grouped_ranks(dense, [], 5, dedupe=False)
+
+    assert [rid for rid, _ in result] == ["a", "b"]
+
+
+def test_rank_keeps_sparse_hits_when_dense_returns_nothing():
+    sparse = [{"_id": "a", "document_id": "1"}, {"_id": "b", "document_id": "2"}]
+
+    result = grouped_ranks([], sparse, 5, dedupe=False)
+
+    assert [rid for rid, _ in result] == ["a", "b"]
 
 
 def test_upload_retry_only_embeds_and_writes_missing_chunks(mocker):
@@ -74,13 +91,33 @@ def test_filtered_retrieval_returns_only_passage_text(mocker):
     embed.assert_called_once_with(["leave?"], "query")
     index.fetch.assert_called_once_with("pc_sparse_v0_test_documents_org", ["chunk"], ["text", "document_id"])
     index.fetch.return_value = {"chunk": {**doc, "document_id": "another-document"}}
-    assert pinecone_vector.search_document_chunks("leave?", "org", 1, "d") == []
+    with pytest.raises(pinecone_vector.VectorSearchError):
+        pinecone_vector.search_document_chunks("leave?", "org", 1, "d")
 
 
-def test_search_failure_returns_no_chunks(mocker):
+def test_document_scoped_search_keeps_multiple_chunks_from_one_document(mocker):
+    doc = document()
+    dense = [{"_id": f"chunk-{i}", "document_id": "d"} for i in range(5)]
+    sparse = list(reversed(dense))
+    mocker.patch.object(pinecone_vector, "_embed",
+                        return_value=[(doc["embedding"], doc["sparse_embedding"])])
+    index = mocker.patch.object(pinecone_vector, "get_index").return_value
+    index.search.return_value = dense
+    index.fetch.return_value = {
+        row["_id"]: {"text": f"text {i}", "document_id": "d"}
+        for i, row in enumerate(dense)
+    }
+
+    chunks = pinecone_vector.search_document_chunks("leave?", "org", 5, "d")
+
+    assert len(chunks) == 5
+
+
+def test_search_failure_is_not_silently_empty(mocker):
     mocker.patch.object(pinecone_vector, "_embed", side_effect=ValueError("bad embedding"))
 
-    assert pinecone_vector.search_document_chunks("leave?", "org") == []
+    with pytest.raises(pinecone_vector.VectorSearchError):
+        pinecone_vector.search_document_chunks("leave?", "org")
 
 
 def test_document_round_trip_and_lossless_limits():
@@ -161,30 +198,81 @@ def test_rest_search_and_fetch_use_the_same_tenant_and_document(monkeypatch):
     assert [r["text"] for r in hits] == ["leave policy"]
 
 
-def test_cache_threshold_and_filename_filter(mocker):
+def test_rest_delete_sends_ids_or_filter(monkeypatch):
+    captured = {}
+
+    def reply(request):
+        captured["path"] = request.url.path
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"deleted_count": 1})
+
+    monkeypatch.setenv("PINECONE_API_KEY", "fixture")
+    monkeypatch.setenv("PINECONE_INDEX_HOST", "test.svc.use1.pinecone.io")
+    index = DocumentIndex()
+    index.http.close()
+    with httpx.Client(base_url="https://test.svc.use1.pinecone.io", transport=httpx.MockTransport(reply)) as http:
+        index.http = http
+        index.delete("documents_org1", ids=["a"])
+        assert captured["path"] == "/namespaces/documents_org1/documents/delete"
+        assert captured["body"] == {"ids": ["a"]}
+
+        index.delete("documents_org1", filter={"document_id": {"$eq": "d"}})
+        assert captured["body"] == {"filter": {"document_id": {"$eq": "d"}}}
+
+        with pytest.raises(ValueError):
+            index.delete("documents_org1")
+
+
+def test_cache_threshold_and_document_filter(mocker):
     mocker.patch("app.services.pinecone_vector.embed_texts", return_value=[[0.5] * 1024])
     index = mocker.patch("app.services.pinecone_vector.get_index").return_value
-    hit = {"_score": 0.7, "text": "answer", "question": "old", "source": "file"}
+    hit = {"_score": 0.7, "text": "answer", "question": "old", "source": "file", "document_id": "doc-1"}
     index.search.return_value = [hit]
-    assert get_semantic_question_cache("new", "file", "org") is None
+    assert get_semantic_question_cache("new", "doc-1", "org") is None
     hit["_score"] = 0.71
-    assert get_semantic_question_cache("new", "file", "org")["answer"] == "answer"
+    assert get_semantic_question_cache("new", "doc-1", "org")["answer"] == "answer"
     assert index.search.call_args.args[0] == "pc_sparse_v0_test_semantic_cache_org"
-    assert index.search.call_args.args[4] == {"source": {"$eq": "file"}}
+    where = index.search.call_args.args[4]
+    assert {"document_id": {"$eq": "doc-1"}} in where["$and"]
+    created_filter = next(clause for clause in where["$and"] if "created_at" in clause)
+    assert created_filter["created_at"]["$gte"] > 0
+
+
+def test_semantic_cache_expires_old_answers(mocker):
+    mocker.patch("app.services.pinecone_vector.embed_texts", return_value=[[0.5] * 1024])
+    index = mocker.patch("app.services.pinecone_vector.get_index").return_value
+    index.search.return_value = [{
+        "_score": 0.9,
+        "text": "stale answer",
+        "question": "old",
+        "source": "file",
+        "document_id": "doc-1",
+        "created_at": 0,
+    }]
+
+    assert get_semantic_question_cache("new", "doc-1", "org") is None
 
 
 def test_semantic_cache_write_uses_the_tenant_namespace(mocker):
     index = mocker.patch.object(pinecone_vector, "get_index").return_value
-    mocker.patch.object(pinecone_vector, "embed_texts", return_value=[[0.1] * 1024])
+    embed = mocker.patch.object(pinecone_vector, "embed_texts", return_value=[[0.1] * 1024])
     index.embed_sparse.return_value = [{"indices": [1], "values": [0.5]}]
 
-    pinecone_vector.save_semantic_question_cache("question", "answer", "file.pdf", "org")
+    pinecone_vector.save_semantic_question_cache("question", "answer", "file.pdf", "doc-1", "org")
 
+    # The vector must be the question's, not the answer's.
+    embed.assert_called_once_with(["question"], model="baai/bge-m3")
     namespace, docs = index.upsert.call_args.args
     assert namespace == "pc_sparse_v0_test_semantic_cache_org"
     assert docs[0]["text"] == "answer"
     assert docs[0]["question"] == "question"
     assert docs[0]["source"] == "file.pdf"
+    assert docs[0]["document_id"] == "doc-1"
+    assert docs[0]["created_at"] > 0
+    # Expired entries for this document are purged on write.
+    delete_namespace = index.delete.call_args.args[0]
+    assert delete_namespace == namespace
+    assert index.delete.call_args.kwargs["filter"]["$and"][0] == {"document_id": {"$eq": "doc-1"}}
 
 
 def test_worker_and_ask_share_the_pinecone_adapter():

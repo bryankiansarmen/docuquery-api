@@ -7,12 +7,14 @@ from app.services.cache import (
 
 def test_create_answer_key():
     question = "What is this?"
-    file_name = "test.pdf"
+    document_id = "doc-1"
 
-    key = create_answer_key(question, file_name)
+    key = create_answer_key(question, document_id)
 
     assert isinstance(key, str)
     assert len(key) == 64
+    # A revised document gets a different id, so it cannot reuse old answers.
+    assert key != create_answer_key(question, "doc-2")
 
 def test_get_answer_cache_hit(mock_redis):
     mock_redis.get.return_value = json.dumps("cached answer")

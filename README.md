@@ -62,7 +62,12 @@ Writes and queries use OpenRouter `BAAI/bge-m3` for dense embeddings and Pinecon
    pip install -r requirements.txt
    ```
 
-4. **Start the application**
+4. **Install test dependencies (optional)**
+   ```bash
+   pip install -r requirements-dev.txt
+   ```
+
+5. **Start the application**
    ```bash
    uvicorn app.main:app --reload --port 8000
    ```
@@ -96,7 +101,8 @@ Rate limits are enforced per `X-API-Key` (falling back to client IP) with a fixe
 | `OPENROUTER_CHAT_MODEL`| No      | Chat model for answer generation (default: `deepseek/deepseek-chat`)        |
 | `OPENROUTER_EMBEDDING_MODEL`| No | Embedding model (default: `baai/bge-m3`)                      |
 | `APP_API_KEY`         | **Yes**  | Secret key required for all endpoints (`X-API-Key` header)                  |
-| `APP_API_KEYS`        | No       | Optional JSON mapping `{"tenant_id": "api_key", ...}`. When set, the tenant is derived from the `X-API-Key` and self-declared `X-Tenant-Id` headers are rejected |
+| `APP_API_KEYS`        | No       | Optional JSON mapping `{"tenant_id": "api_key", ...}`. When set, the tenant is derived from the `X-API-Key` and self-declared `X-Tenant-Id` headers are rejected. Invalid JSON aborts startup |
+| `CORS_ORIGINS`        | No       | Comma-separated browser origins allowed to call the API directly. Empty by default; the web app proxies server-side |
 | `MAX_UPLOAD_BYTES`    | No       | Maximum PDF upload size in bytes (default: 25MB)                            |
 | `REDIS_HOST`          | No       | Hostname for Redis service (default: `redis` for Docker)                    |
 | `REDIS_PORT`          | No       | Port for Redis service (default: `6379`)                                    |
@@ -104,6 +110,8 @@ Rate limits are enforced per `X-API-Key` (falling back to client IP) with a fixe
 | `WORKER_MAX_ATTEMPTS` | No       | Worker retries per job before marking it failed (default: `3`)              |
 | `WORKER_CONCURRENCY`  | No       | Worker concurrency (default: `2`; use `1` on a 512 MB free instance)        |
 | `WORKER_IN_PROCESS`   | No       | Run the worker inside the API process (default: `false`). Use this on free-tier hosts with no background worker |
+| `PENDING_RECLAIM_MIN_IDLE_MS` | No | Idle time before a pending job is reclaimed (default: `900000`, 15 minutes) |
+| `WORKER_RECLAIM_INTERVAL_SECONDS` | No | How often the worker scans for abandoned jobs (default: `60`) |
 | `PINECONE_API_KEY`    | **Yes**  | Pinecone API key                                                            |
 | `PINECONE_INDEX_HOST` | **Yes**  | Managed Pinecone document index host (e.g. `index-xxxx.svc.region.pinecone.io`) |
 | `PINECONE_NAMESPACE_PREFIX` | **Yes** | Namespace prefix created by the hosted migration run (starts with `pc_sparse_v0_`) |
@@ -122,10 +130,11 @@ Rate limits are enforced per `X-API-Key` (falling back to client IP) with a fixe
 The project uses `pytest` with heavy mocking so tests run in isolation without needing active container instances.
 
 ```bash
+pip install -r requirements-dev.txt
 pytest -v tests/
 ```
 
-Coverage threshold is enforced at 80% minimum via `pytest.ini`.
+Coverage threshold is enforced at 80% minimum via `pytest.ini`. Pinecone and the LLM client are mocked globally, so tests never call live providers.
 
 ## Deployment
 
@@ -178,7 +187,8 @@ docuquery-api/
 │   └── test_worker_integration.py # E2E background worker test
 ├── logs/                # Application log files (Loguru, 1-day rotation)
 ├── Dockerfile           # Docker configuration (python:3.12-slim)
-├── requirements.txt     # Python dependencies
+├── requirements.txt     # Runtime Python dependencies
+├── requirements-dev.txt # Test-only dependencies
 ├── pytest.ini           # Pytest configuration
 ├── .env.example         # Environment variable template
 └── README.md            # You are here

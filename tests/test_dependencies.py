@@ -2,6 +2,7 @@ import pytest
 from unittest.mock import MagicMock, AsyncMock
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from app import dependencies as deps
 from app.dependencies import verify_api_key, get_tenant_id
 from app.main import app
 
@@ -46,6 +47,49 @@ async def test_get_tenant_id_from_header():
 @pytest.mark.asyncio
 async def test_get_tenant_id_empty_falls_back_to_default():
     assert await get_tenant_id(_make_request(), "") == "default"
+
+
+def _configure_tenant_keys(mocker, mapping, shared_key=None):
+    mocker.patch.object(deps, "_tenant_api_keys", mapping)
+    mocker.patch.object(deps, "_tenant_keys_configured", True)
+    mocker.patch.object(deps, "APP_API_KEY", shared_key)
+
+
+@pytest.mark.asyncio
+async def test_tenant_key_derives_tenant_and_ignores_header(mocker):
+    _configure_tenant_keys(mocker, {"org-a": "key-a"})
+    request = _make_request({"X-API-Key": "key-a"})
+
+    assert await get_tenant_id(request, "org-b") == "org-a"
+
+
+@pytest.mark.asyncio
+async def test_tenant_key_rejects_unknown_key(mocker):
+    _configure_tenant_keys(mocker, {"org-a": "key-a"})
+    request = _make_request({"X-API-Key": "not-a-key"})
+
+    with pytest.raises(HTTPException) as exc_info:
+        await get_tenant_id(request, "org-a")
+
+    assert exc_info.value.status_code == 403
+
+
+def test_tenant_key_passes_verification(mocker):
+    _configure_tenant_keys(mocker, {"org-a": "key-a"})
+
+    verify_api_key("key-a")
+
+    with pytest.raises(HTTPException) as exc_info:
+        verify_api_key("not-a-key")
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_shared_key_still_maps_to_default_when_tenant_keys_exist(mocker):
+    _configure_tenant_keys(mocker, {"org-a": "key-a"}, shared_key="shared")
+    request = _make_request({"X-API-Key": "shared"})
+
+    assert await get_tenant_id(request, "org-b") == "default"
 
 
 def test_tenant_header_reaches_storage_scoping(mock_mongo):

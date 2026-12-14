@@ -55,6 +55,17 @@ def test_chunk_text_overlap_preserves_context():
         following_head = following["text"].split("\n")[:2]
         assert following_head == current_tail
 
+def test_chunk_text_overlap_never_exceeds_max_bytes():
+    # Long lines leave the overlap with no room for the next piece. The oldest
+    # overlap lines must be dropped rather than producing an oversized chunk.
+    text = ("x" * 15990 + "\n") * 4
+
+    chunks = chunk_text(text)
+
+    assert len(chunks) > 1
+    for chunk in chunks:
+        assert len(chunk["text"].encode("utf-8")) <= MAX_CHUNK_BYTES
+
 def test_chunk_text_empty():
     assert chunk_text("") == []
 

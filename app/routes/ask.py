@@ -5,7 +5,12 @@ from app.models.schemas import Question
 from app.services.store import get_store
 from app.clients.openrouter import get_chat_client
 from app.services.llm import generate_answer
-from app.services.pinecone_vector import search_document_chunks, get_semantic_question_cache, save_semantic_question_cache
+from app.services.pinecone_vector import (
+    VectorSearchError,
+    search_document_chunks,
+    get_semantic_question_cache,
+    save_semantic_question_cache,
+)
 from app.services.cache import create_answer_key, get_answer_cache, save_answer_cache, get_active_document
 from app.services.chat import get_chat_history, save_chat_turn
 from app.services.document import get_document_metadata
@@ -35,7 +40,6 @@ async def ask_question(question: Question, tenant_id: str = Depends(get_tenant_i
                 "document_id": metadata.get("document_id") or document_id,
                 "page_count": metadata.get("page_count"),
                 "chunk_count": metadata.get("chunk_count"),
-                "content": None,
             })
         else:
             raise HTTPException(status_code=400, detail="Document not found. Please upload the document first.")
@@ -54,11 +58,11 @@ async def ask_question(question: Question, tenant_id: str = Depends(get_tenant_i
     session_id = question.session_id or str(uuid.uuid4())
 
     # Check exact cache first.
-    cache_key = create_answer_key(question.message, file_name, tenant_id)
+    cache_key = create_answer_key(question.message, document_id, tenant_id)
     cached_answer = await asyncio.to_thread(get_answer_cache, cache_key)
     if cached_answer:
         logger.info(f"Exact cache hit: {question.message}")
-        await save_chat_turn(file_name, session_id, question.message, cached_answer)
+        await save_chat_turn(document_id, tenant_id, session_id, question.message, cached_answer)
         return {
             "answer": cached_answer,
             "session_id": session_id,
@@ -69,11 +73,13 @@ async def ask_question(question: Question, tenant_id: str = Depends(get_tenant_i
 
     # Check semantic cache.
     semantic_question_cached = await asyncio.to_thread(
-        get_semantic_question_cache, question.message, file_name, tenant_id
+        get_semantic_question_cache, question.message, document_id, tenant_id
     )
     if semantic_question_cached:
         logger.info(f"Semantic question cache hit: {question.message}")
-        await save_chat_turn(file_name, session_id, question.message, semantic_question_cached["answer"])
+        await save_chat_turn(
+            document_id, tenant_id, session_id, question.message, semantic_question_cached["answer"]
+        )
         return {
             "answer": semantic_question_cached["answer"],
             "session_id": session_id,
@@ -85,23 +91,39 @@ async def ask_question(question: Question, tenant_id: str = Depends(get_tenant_i
     logger.info(f"Processing question: {question.message}")
 
     try:
-        history = await get_chat_history(file_name, session_id)
+        history = await get_chat_history(document_id, tenant_id, session_id)
 
-        chunks = await asyncio.to_thread(
-            search_document_chunks,
-            question.message,
-            tenant_id=tenant_id,
-            n=5,
-            document_id=document_id,
-        )
+        try:
+            chunks = await asyncio.to_thread(
+                search_document_chunks,
+                question.message,
+                tenant_id=tenant_id,
+                n=5,
+                document_id=document_id,
+            )
+        except VectorSearchError:
+            raise HTTPException(status_code=503, detail="Document search is temporarily unavailable")
+
         if not chunks:
+            # Do not ask the model with no evidence, and do not cache the result.
             logger.warning("No chunks retrieved for question")
+            answer = "I couldn't find anything in this document that answers that question."
+            await save_chat_turn(document_id, tenant_id, session_id, question.message, answer)
+            return {
+                "answer": answer,
+                "session_id": session_id,
+                "source_file": file_name,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "cache_type": "no_context",
+            }
 
         answer = await asyncio.to_thread(generate_answer, question.message, chunks, history, get_chat_client())
 
-        await save_chat_turn(file_name, session_id, question.message, answer)
+        await save_chat_turn(document_id, tenant_id, session_id, question.message, answer)
         await asyncio.to_thread(save_answer_cache, cache_key, answer)
-        await asyncio.to_thread(save_semantic_question_cache, question.message, answer, file_name, tenant_id)
+        await asyncio.to_thread(
+            save_semantic_question_cache, question.message, answer, file_name, document_id, tenant_id
+        )
 
         return {
             "answer": answer,

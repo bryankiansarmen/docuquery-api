@@ -29,4 +29,8 @@ try:
     redis_client.ping()
     logger.info(f"Connected to Redis at {REDIS_HOST}:{REDIS_PORT}")
 except Exception as e:
+    # Drop the half-initialized client: callers guard on ``redis_client is None``
+    # to decide whether Redis is usable, so keeping a dead one produces 500s
+    # instead of the intended graceful degradation.
+    redis_client = None
     logger.warning(f"Could not connect to Redis: {e}. Caching disabled.")

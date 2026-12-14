@@ -4,7 +4,7 @@ from pydantic import BaseModel, Field
 from typing import Optional
 
 class Question(BaseModel):
-    message: str
+    message: str = Field(min_length=1, max_length=4000)
     document_id: str
     session_id: Optional[str] = None
 

@@ -7,6 +7,7 @@ from app.dependencies import verify_api_key, get_tenant_id
 from app.rate_limit import rate_limit
 from app.services.store import get_store
 from app.services.cache import get_document_metadata as get_redis_metadata
+from app.services.document import get_document_metadata
 
 router = APIRouter()
 
@@ -29,32 +30,53 @@ async def upload_document(file: UploadFile, request: Request, tenant_id: str = D
     document_id = hashlib.sha256(file_bytes).hexdigest()
 
     store = get_store(tenant_id)
-    if store.get("document_id") == document_id:
+    existing = await asyncio.to_thread(get_redis_metadata, document_id, tenant_id)
+
+    # Mongo is the source of truth for /documents, so a cached "already
+    # processed" hint is only trusted when the metadata is actually there.
+    # Otherwise a stale Redis entry would leave a document that can never be
+    # selected or asked about.
+    if store.get("document_id") == document_id or existing:
+        confirmed = await get_document_metadata(document_id, tenant_id=tenant_id)
+    else:
+        confirmed = None
+
+    if confirmed and store.get("document_id") == document_id:
         return JSONResponse(
-            content={"message": "Document already active", "status": JobStatus.completed},
+            content={
+                "message": "Document already active",
+                "status": JobStatus.completed,
+                "document_id": document_id,
+            },
             status_code=200
         )
 
-    existing = await asyncio.to_thread(get_redis_metadata, document_id, tenant_id)
-    if existing:
+    if confirmed and existing:
         store.update(existing)
         return JSONResponse(
-            content={"message": "Document already processed", "status": JobStatus.completed},
+            content={
+                "message": "Document already processed",
+                "status": JobStatus.completed,
+                "document_id": document_id,
+            },
             status_code=200
         )
 
-    job_id = publish_upload_job(document_id, file.filename, file_bytes, tenant_id)
+    job_id = await asyncio.to_thread(
+        publish_upload_job, document_id, file.filename, file_bytes, tenant_id
+    )
 
     return {
         "message": "Document accepted for processing",
         "job_id": job_id,
-        "status": JobStatus.pending
+        "status": JobStatus.pending,
+        "document_id": document_id,
     }
 
 
 @router.get("/upload/status/{job_id}", dependencies=[Depends(verify_api_key), Depends(rate_limit(60, 60))])
-async def get_upload_status(job_id: str):
-    status = get_job_status(job_id)
-    if not status:
+async def get_upload_status(job_id: str, tenant_id: str = Depends(get_tenant_id)):
+    status = await asyncio.to_thread(get_job_status, job_id)
+    if not status or status.get("tenant_id", "default") != tenant_id:
         raise HTTPException(status_code=404, detail="Job not found")
     return status

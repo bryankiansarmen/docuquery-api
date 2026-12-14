@@ -31,6 +31,7 @@ def mock_redis_stream():
     mock = MagicMock()
     mock.xadd.side_effect = xadd
     mock.xreadgroup.side_effect = xreadgroup
+    mock.xpending_range.return_value = []
     mock.setex.side_effect = setex
     mock.get.side_effect = get
     return mock
@@ -76,6 +77,9 @@ def test_worker_integration_flow(client, mocker, mock_redis_stream):
         
     assert final_status == JobStatus.completed
     assert response.json()["message"] == "Document accepted for processing"
+    # Acknowledged jobs must also be deleted from the stream, otherwise the
+    # base64 PDF payload stays in Redis forever.
+    mock_redis_stream.xdel.assert_called()
 
     # Gracefully stop the worker thread
     stop_event.set()

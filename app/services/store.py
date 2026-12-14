@@ -10,7 +10,6 @@ def _default_state() -> dict:
         "document_id": None,
         "page_count": None,
         "chunk_count": None,
-        "content": None,
     }
 
 

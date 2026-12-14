@@ -2,26 +2,6 @@ from loguru import logger
 from app.db.mongo import document_metadata_collection, document_metadata_collection_sync
 from app.models.schemas import DocumentMetadata
 
-async def save_document_metadata(metadata: DocumentMetadata) -> bool:
-    if document_metadata_collection is None:
-        logger.warning("MongoDB unavailable, skipping metadata save")
-        return False
-
-    try:
-        query = {"document_id": metadata.document_id}
-        if metadata.user_id:
-            query["user_id"] = metadata.user_id
-        await document_metadata_collection.update_one(
-            query,
-            {"$set": metadata.model_dump()},
-            upsert=True
-        )
-        logger.info(f"Save metadata for document: {metadata.file_name}")
-        return True
-    except Exception as e:
-        logger.error(f"Failed to save metadata: {e}")
-        return False
-
 async def get_document_metadata(document_id: str, tenant_id: str | None = None) -> dict | None:
     if document_metadata_collection is None:
         logger.warning("MongoDB unavailable, skipping metadata retrieval")
@@ -39,6 +19,18 @@ async def get_document_metadata(document_id: str, tenant_id: str | None = None) 
     except Exception as e:
         logger.error(f"Failed to retrieve metadata: {e}")
         return None
+
+async def count_documents(tenant_id: str | None = None) -> int:
+    if document_metadata_collection is None:
+        return 0
+
+    query = {"user_id": tenant_id} if tenant_id else {}
+    try:
+        return await document_metadata_collection.count_documents(query)
+    except Exception as e:
+        logger.error(f"Failed to count documents: {e}")
+        return 0
+
 
 async def get_all_document_metadata(
     tenant_id: str | None = None,

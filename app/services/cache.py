@@ -15,8 +15,10 @@ def _dumps(value) -> str:
     return json.dumps(value, default=_json_default)
 
 
-def create_answer_key(question: str, file_name: str, tenant_id: str | None = None) -> str:
-    return hashlib.sha256(f"{question}{file_name}{tenant_id or DEFAULT_TENANT}".encode()).hexdigest()
+def create_answer_key(question: str, document_id: str, tenant_id: str | None = None) -> str:
+    return hashlib.sha256(
+        f"{question}{document_id}{tenant_id or DEFAULT_TENANT}".encode()
+    ).hexdigest()
 
 def get_answer_cache(key: str):
     if not redis_client: return None

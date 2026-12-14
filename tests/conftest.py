@@ -7,6 +7,8 @@ import sys
 
 os.environ["APP_API_KEY"] = "test-api-key"
 os.environ["PINECONE_NAMESPACE_PREFIX"] = "pc_sparse_v0_test_"
+os.environ["PINECONE_API_KEY"] = "test-pinecone-key"
+os.environ["PINECONE_INDEX_HOST"] = "test.svc.use1.pinecone.io"
 os.environ["OPENROUTER_API_KEY"] = "test-openrouter-key"
 os.environ["OPENROUTER_CHAT_MODEL"] = "deepseek/deepseek-chat"
 os.environ["OPENROUTER_EMBEDDING_MODEL"] = "baai/bge-m3"
@@ -50,6 +52,7 @@ def mock_mongo(mocker):
     mock_doc_collection.update_one = AsyncMock()
     # Default find_one to None (docs lookups miss unless a test sets a value).
     mock_doc_collection.find_one = AsyncMock(return_value=None)
+    mock_doc_collection.count_documents = AsyncMock(return_value=0)
     mock_doc_collection.delete_one = AsyncMock()
     
     mocker.patch("app.services.chat.chat_history_collection", mock_chat_collection)
@@ -59,6 +62,17 @@ def mock_mongo(mocker):
         "chat": mock_chat_collection,
         "document": mock_doc_collection
     }
+
+@pytest.fixture(autouse=True, scope="function")
+def mock_pinecone(mocker):
+    """Keep tests offline: no test may call the live Pinecone control plane."""
+    index = MagicMock()
+    index.search.return_value = []
+    index.fetch.return_value = {}
+    index.embed_sparse.return_value = []
+    mocker.patch("app.services.pinecone_vector.get_index", return_value=index)
+    return index
+
 
 @pytest.fixture(autouse=True, scope="function")
 def mock_openrouter(mocker):

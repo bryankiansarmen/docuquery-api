@@ -33,7 +33,8 @@ def _split_long_line(line: str, max_bytes: int) -> list[str]:
                 pieces.append(current)
                 current = ""
             # A single word can itself exceed max_bytes; slice it by bytes.
-            pieces.extend(_split_by_bytes(word, max_bytes))
+            # Leave one byte for the newline added when the chunk is joined.
+            pieces.extend(_split_by_bytes(word, max(1, max_bytes - 1)))
         else:
             current = candidate
     if current:
@@ -99,6 +100,12 @@ def chunk_text(
             piece_bytes = len(piece.encode("utf-8")) + 1  # +1 for the newline
             if buffer and buffer_bytes + piece_bytes > max_bytes:
                 flush()
+                # Overlap can itself fill the budget. Drop the oldest overlap
+                # lines until the next piece fits, so no chunk exceeds the
+                # store's record limit.
+                while buffer and buffer_bytes + piece_bytes > max_bytes:
+                    removed = buffer.pop(0)
+                    buffer_bytes -= len(removed.encode("utf-8")) + 1
             buffer.append(piece)
             buffer_bytes += piece_bytes
 

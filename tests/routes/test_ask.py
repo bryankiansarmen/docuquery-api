@@ -1,6 +1,7 @@
 import pytest
 from app.routes import ask
 from app.services import store as store_mod
+from app.services.pinecone_vector import VectorSearchError
 from unittest.mock import AsyncMock
 
 DEFAULT_METADATA = {
@@ -106,6 +107,54 @@ def test_ask_full_ai_generation(client, mocker):
 
     mock_save_cache.assert_called_once()
     mock_save_semantic.assert_called_once()
+
+
+def test_ask_without_context_does_not_call_the_model_or_cache(client, mocker):
+    mocker.patch("app.routes.ask.get_answer_cache", return_value=None)
+    mocker.patch("app.routes.ask.get_semantic_question_cache", return_value=None)
+    mocker.patch("app.routes.ask.search_document_chunks", return_value=[])
+    mock_generate = mocker.patch("app.routes.ask.generate_answer")
+    mock_save_cache = mocker.patch("app.routes.ask.save_answer_cache")
+    mock_save_semantic = mocker.patch("app.routes.ask.save_semantic_question_cache")
+
+    response = client.post(
+        "/ask",
+        json={"message": "Query", "document_id": "test_id"},
+        headers={"X-API-Key": "test-api-key"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["cache_type"] == "no_context"
+    mock_generate.assert_not_called()
+    mock_save_cache.assert_not_called()
+    mock_save_semantic.assert_not_called()
+
+
+def test_ask_returns_503_when_search_fails(client, mocker):
+    mocker.patch("app.routes.ask.get_answer_cache", return_value=None)
+    mocker.patch("app.routes.ask.get_semantic_question_cache", return_value=None)
+    mocker.patch(
+        "app.routes.ask.search_document_chunks",
+        side_effect=VectorSearchError("down"),
+    )
+
+    response = client.post(
+        "/ask",
+        json={"message": "Query", "document_id": "test_id"},
+        headers={"X-API-Key": "test-api-key"},
+    )
+
+    assert response.status_code == 503
+
+
+def test_ask_rejects_oversized_question(client):
+    response = client.post(
+        "/ask",
+        json={"message": "x" * 4001, "document_id": "test_id"},
+        headers={"X-API-Key": "test-api-key"},
+    )
+
+    assert response.status_code == 422
 
 
 def test_ask_fails_server_error(client, mocker):

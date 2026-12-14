@@ -31,7 +31,7 @@ def publish_upload_job(
         "tenant_id": tenant_id or "default",
     })
 
-    save_job_status(job_id, "pending", "Queued for processing")
+    save_job_status(job_id, "pending", "Queued for processing", tenant_id)
     logger.info(f"Published upload job: {job_id} for {file_name}")
 
     return job_id
@@ -59,16 +59,20 @@ def get_job_status(job_id: str) -> dict | None:
 
     return json.loads(value) if value else None
 
-def save_job_status(job_id: str, status: str, message: str = ""):
+def save_job_status(
+    job_id: str,
+    status: str,
+    message: str = "",
+    tenant_id: str | None = None,
+):
     if not redis_client:
         return
 
-    redis_client.setex(
-        f"job:{job_id}",
-        86400, # 24hr TTL
-        json.dumps({
-            "job_id": job_id,
-            "status": status,
-            "message": message
-        })
-    )
+    payload = {
+        "job_id": job_id,
+        "status": status,
+        "message": message,
+    }
+    if tenant_id:
+        payload["tenant_id"] = tenant_id
+    redis_client.setex(f"job:{job_id}", 86400, json.dumps(payload))  # 24hr TTL

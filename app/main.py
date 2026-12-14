@@ -1,11 +1,14 @@
 from contextlib import asynccontextmanager
+import asyncio
 import os
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from app.routes import upload, ask, documents, sessions
 from dotenv import load_dotenv
 from loguru import logger
 from app.db.mongo import document_metadata_collection, chat_history_collection
+from app.db.redis import redis_client
 from app.services.stream import create_consumer_group
 
 load_dotenv()
@@ -36,7 +39,7 @@ async def lifespan(app: FastAPI):
 
         if chat_history_collection is not None:
             await chat_history_collection.create_index(
-                [("document_id", 1), ("session_id", 1), ("timestamp", -1)]
+                [("tenant_id", 1), ("document_id", 1), ("session_id", 1), ("timestamp", -1)]
             )
             if CHAT_HISTORY_TTL_DAYS > 0:
                 await chat_history_collection.create_index(
@@ -45,7 +48,7 @@ async def lifespan(app: FastAPI):
             logger.info("Indexes created for chat_history_collection")
 
         # Initialize Redis consumer group
-        create_consumer_group()
+        await asyncio.to_thread(create_consumer_group)
 
     except Exception as e:
         logger.error(f"Startup tasks failed: {e}")
@@ -62,17 +65,29 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="DocuQuery API", lifespan=lifespan)
 
 LOG_DIR = os.getenv("LOG_DIR", "/tmp/logs" if os.getenv("RENDER") else "logs")
-logger.add(os.path.join(LOG_DIR, "app.log"), rotation="1 day", level="INFO")
-
-CORS_ORIGINS = os.getenv("CORS_ORIGINS", "*").split(",")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=CORS_ORIGINS,
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+logger.add(
+    os.path.join(LOG_DIR, "app.log"),
+    rotation="1 day",
+    retention="7 days",
+    level="INFO",
 )
+
+# The web app proxies API calls server-side, so browsers never need CORS. Only
+# add the middleware when an operator explicitly lists trusted origins.
+CORS_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("CORS_ORIGINS", "").split(",")
+    if origin.strip()
+]
+
+if CORS_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=CORS_ORIGINS,
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
 app.include_router(upload.router)
 app.include_router(ask.router)
@@ -81,4 +96,24 @@ app.include_router(sessions.router)
 
 @app.get("/health")
 async def health_check():
-    return {"status": "healthy"}
+    checks = {"redis": "unavailable", "mongo": "unavailable"}
+
+    if redis_client is not None:
+        try:
+            await asyncio.to_thread(redis_client.ping)
+            checks["redis"] = "ok"
+        except Exception:
+            pass
+
+    if document_metadata_collection is not None:
+        try:
+            await document_metadata_collection.database.command("ping")
+            checks["mongo"] = "ok"
+        except Exception:
+            pass
+
+    healthy = all(value == "ok" for value in checks.values())
+    return JSONResponse(
+        status_code=200 if healthy else 503,
+        content={"status": "healthy" if healthy else "degraded", "checks": checks},
+    )

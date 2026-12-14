@@ -45,6 +45,15 @@ def test_list_sessions_returns_grouped_sessions(mock_mongo):
     assert body["sessions"][0]["title"] == "What is the summary?"
     assert body["sessions"][0]["message_count"] == 4
 
+    pipeline = mock_mongo["chat"].aggregate.call_args.args[0]
+    # Oldest first so the title is the question that opened the session.
+    assert pipeline[1] == {"$sort": {"timestamp": 1}}
+    group = pipeline[2]["$group"]
+    assert group["title"] == {"$first": "$question"}
+    # Each turn stores a question and an answer.
+    assert group["message_count"] == {"$sum": 2}
+    assert group["updated_at"] == {"$last": "$timestamp"}
+
 
 def test_list_sessions_document_not_found(mock_mongo):
     mock_mongo["document"].find_one = AsyncMock(return_value=None)
@@ -83,6 +92,12 @@ def test_session_messages_returns_turns(mock_mongo):
     roles = [m["role"] for m in body["messages"]]
     assert roles == ["user", "assistant", "user", "assistant"]
     assert body["messages"][0]["content"] == "Hello"
+
+    # Chat history is scoped to both the tenant and the document, so two
+    # tenants with the same filename cannot read each other's conversations.
+    query = mock_mongo["chat"].find.call_args.args[0]
+    assert query["tenant_id"] == "tenant-1"
+    assert query["document_id"] == "doc-1"
 
 
 def test_session_messages_document_not_found(mock_mongo):

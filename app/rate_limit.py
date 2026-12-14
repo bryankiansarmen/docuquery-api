@@ -5,6 +5,16 @@ from app.db.redis import redis_client
 
 RATE_LIMIT_ENABLED = os.getenv("RATE_LIMIT_ENABLED", "true").lower() != "false"
 
+# Increment and set the fixed-window TTL in one atomic operation, so a crash
+# between the two cannot leave a counter that never expires.
+_RATE_LIMIT_SCRIPT = """
+local current = redis.call('INCR', KEYS[1])
+if current == 1 then
+  redis.call('EXPIRE', KEYS[1], ARGV[1])
+end
+return current
+"""
+
 
 def _identifier(request: Request) -> str:
     api_key = request.headers.get("X-API-Key")
@@ -29,13 +39,20 @@ def rate_limit(limit: int, window_seconds: int = 60):
             return
 
         identifier = _identifier(request)
-        redis_key = f"rate-limit:{request.url.path}:{identifier}"
+        # Bucket on the route template (e.g. /documents/{document_id}), not the
+        # concrete path, so varying a path id cannot mint a fresh budget.
+        scope = getattr(request, "scope", None)
+        route = scope.get("route") if isinstance(scope, dict) else None
+        route_path = getattr(route, "path", None) or request.url.path
+        # Never place the raw API key in Redis; a short hash is enough to
+        # distinguish callers and cannot be replayed as a credential.
+        redis_key = f"rate-limit:{route_path}:{_mask(identifier)}"
 
         try:
             # Redis client is synchronous; offload so we don't block the loop.
-            current = await asyncio.to_thread(redis_client.incr, redis_key)
-            if current == 1:
-                await asyncio.to_thread(redis_client.expire, redis_key, window_seconds)
+            current = await asyncio.to_thread(
+                redis_client.eval, _RATE_LIMIT_SCRIPT, 1, redis_key, window_seconds
+            )
             if current > limit:
                 raise HTTPException(status_code=429, detail="Rate limit exceeded. Try again later.")
         except HTTPException:

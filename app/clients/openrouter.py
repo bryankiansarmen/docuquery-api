@@ -41,16 +41,6 @@ def get_embedding_client():
     return _embedding_client
 
 
-def chat(messages: list[dict], model: str | None = None) -> str:
-    """Send a chat completion request and return the assistant message text."""
-    client = get_chat_client()
-    response = client.chat.completions.create(
-        model=model or OPENROUTER_CHAT_MODEL,
-        messages=messages,
-    )
-    return response.choices[0].message.content
-
-
 def embed_texts(texts: Sequence[str], model: str | None = None) -> list[list[float]]:
     """Embed a batch of texts using OpenRouter's OpenAI-compatible embeddings API.
 

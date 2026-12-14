@@ -1,21 +1,5 @@
-from app.services.document import save_document_metadata, get_document_metadata, get_all_document_metadata
-from app.models.schemas import DocumentMetadata
+from app.services.document import get_document_metadata, get_all_document_metadata
 from unittest.mock import MagicMock, AsyncMock
-
-async def test_save_document_metadata(mock_mongo):
-    metadata = DocumentMetadata(
-        document_id="doc123",
-        file_name="test.pdf",
-        chunk_count=10,
-        page_count=2
-    )
-    
-    await save_document_metadata(metadata)
-    
-    mock_mongo["document"].update_one.assert_called_once()
-    args, kwargs = mock_mongo["document"].update_one.call_args
-    assert args[0] == {"document_id": "doc123"}
-    assert "$set" in args[1]
 
 async def test_get_document_metadata(mock_mongo):
     mock_mongo["document"].find_one.return_value = {"document_id": "doc123", "file_name": "test.pdf"}

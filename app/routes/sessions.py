@@ -16,8 +16,7 @@ async def sessions_list(
     metadata = await get_document_metadata(document_id, tenant_id=tenant_id)
     if not metadata:
         raise HTTPException(status_code=404, detail="Document not found")
-    file_name = metadata.get("file_name")
-    sessions = await list_chat_sessions(file_name, limit=limit)
+    sessions = await list_chat_sessions(document_id, tenant_id, limit=limit)
     return {"document_id": document_id, "sessions": sessions}
 
 
@@ -30,6 +29,5 @@ async def session_detail(
     metadata = await get_document_metadata(document_id, tenant_id=tenant_id)
     if not metadata:
         raise HTTPException(status_code=404, detail="Document not found")
-    file_name = metadata.get("file_name")
-    messages = await get_session_messages(file_name, session_id)
+    messages = await get_session_messages(document_id, tenant_id, session_id)
     return {"session_id": session_id, "document_id": document_id, "messages": messages}

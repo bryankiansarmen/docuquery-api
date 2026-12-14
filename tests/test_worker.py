@@ -1,0 +1,110 @@
+import base64
+from unittest.mock import MagicMock
+
+from app import worker
+from app.models.schemas import JobStatus
+
+
+def _pending(message_id, consumer):
+    return {"message_id": message_id, "consumer": consumer}
+
+
+def test_reclaim_claims_only_other_consumers(mocker):
+    redis = MagicMock()
+    redis.xpending_range.return_value = [
+        _pending("1-0", "worker_crashed"),
+        _pending("2-0", worker.CONSUMER_NAME),
+    ]
+    redis.xclaim.return_value = [("1-0", {"job_id": "j1"})]
+    mocker.patch.object(worker, "redis_client", redis)
+
+    claimed = worker.reclaim_pending()
+
+    assert claimed == [("1-0", {"job_id": "j1"})]
+    # The live consumer's own in-flight entry must not be claimed again.
+    assert redis.xclaim.call_args.args[4] == ["1-0"]
+
+
+def test_reclaim_pages_through_pending(mocker):
+    redis = MagicMock()
+    first = [_pending(f"{i}-0", "worker_crashed") for i in range(100)]
+    second = [_pending(f"{i}-0", "worker_crashed") for i in range(100, 102)]
+    redis.xpending_range.side_effect = [first, second]
+    redis.xclaim.return_value = []
+    mocker.patch.object(worker, "redis_client", redis)
+
+    worker.reclaim_pending()
+
+    assert redis.xpending_range.call_count == 2
+    assert len(redis.xclaim.call_args.args[4]) == 102
+    # The second page starts strictly after the first page's last id.
+    assert redis.xpending_range.call_args_list[1].kwargs["min"] == "(99-0"
+
+
+def test_reclaim_pages_past_a_page_of_own_entries(mocker):
+    redis = MagicMock()
+    own = [_pending(f"{i}-0", worker.CONSUMER_NAME) for i in range(100)]
+    other = [_pending("200-0", "worker_crashed")]
+    redis.xpending_range.side_effect = [own, other]
+    redis.xclaim.return_value = [("200-0", {"job_id": "j2"})]
+    mocker.patch.object(worker, "redis_client", redis)
+
+    claimed = worker.reclaim_pending()
+
+    assert claimed == [("200-0", {"job_id": "j2"})]
+    # Paging must advance from the raw page, not the (empty) filtered list.
+    assert redis.xpending_range.call_args_list[1].kwargs["min"] == "(99-0"
+
+
+def test_reclaim_returns_empty_when_redis_fails(mocker):
+    redis = MagicMock()
+    redis.xpending_range.side_effect = Exception("down")
+    mocker.patch.object(worker, "redis_client", redis)
+
+    assert worker.reclaim_pending() == []
+
+
+def test_process_job_marks_failed_and_acknowledges_after_retries(mocker):
+    mocker.patch.object(worker, "MAX_ATTEMPTS", 2)
+    mocker.patch("app.worker.time.sleep")
+    save_status = mocker.patch.object(worker, "save_job_status")
+    acknowledge = mocker.patch.object(worker, "_acknowledge")
+    mocker.patch.object(
+        worker, "extract_text_from_pdf", side_effect=ValueError("bad pdf")
+    )
+    data = {
+        "job_id": "j1",
+        "file_name": "broken.pdf",
+        "document_id": "d1",
+        "file_bytes": base64.b64encode(b"not a pdf").decode(),
+    }
+
+    result = worker.process_job("1-0", data)
+
+    assert result is False
+    acknowledge.assert_called_once_with("1-0")
+    statuses = [call.args[1] for call in save_status.call_args_list]
+    assert statuses[0] == JobStatus.processing
+    assert statuses[-1] == JobStatus.failed
+
+
+def test_process_job_retries_before_failing(mocker):
+    mocker.patch.object(worker, "MAX_ATTEMPTS", 3)
+    sleep = mocker.patch("app.worker.time.sleep")
+    mocker.patch.object(worker, "save_job_status")
+    mocker.patch.object(worker, "_acknowledge")
+    extract = mocker.patch.object(
+        worker, "extract_text_from_pdf", side_effect=ValueError("bad pdf")
+    )
+    data = {
+        "job_id": "j1",
+        "file_name": "broken.pdf",
+        "document_id": "d1",
+        "file_bytes": base64.b64encode(b"not a pdf").decode(),
+    }
+
+    worker.process_job("1-0", data)
+
+    assert extract.call_count == 3
+    # Two back-off sleeps between the three attempts.
+    assert sleep.call_count == 2
