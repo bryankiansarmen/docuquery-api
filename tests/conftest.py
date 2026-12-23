@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 
 import os
 import sys
+import tempfile
 
 os.environ["APP_API_KEY"] = "test-api-key"
 os.environ["PINECONE_NAMESPACE_PREFIX"] = "pc_sparse_v0_test_"
@@ -12,6 +13,13 @@ os.environ["PINECONE_INDEX_HOST"] = "test.svc.use1.pinecone.io"
 os.environ["OPENROUTER_API_KEY"] = "test-openrouter-key"
 os.environ["OPENROUTER_CHAT_MODEL"] = "deepseek/deepseek-chat"
 os.environ["OPENROUTER_EMBEDDING_MODEL"] = "baai/bge-m3"
+
+# app loads the developer's .env on import, and load_dotenv never overrides a
+# variable that is already set, so these blanks keep real services out of tests.
+for _name in ("MONGO_URL", "MONGO_USERNAME", "MONGO_PASSWORD", "APP_API_KEYS", "CORS_ORIGINS"):
+    os.environ[_name] = ""
+os.environ["WORKER_IN_PROCESS"] = "false"
+os.environ["LOG_DIR"] = tempfile.mkdtemp()
 
 sys.modules['redis'] = MagicMock()
 sys.modules['motor'] = MagicMock()
@@ -31,6 +39,7 @@ def mock_redis(mocker):
     mock_redis_client.get.return_value = None
     mock_redis_client.incr.return_value = 1
     mock_redis_client.expire.return_value = True
+    mock_redis_client.eval.return_value = 1
 
     mocker.patch("app.db.redis.redis_client", mock_redis_client)
     mocker.patch("app.rate_limit.redis_client", mock_redis_client)

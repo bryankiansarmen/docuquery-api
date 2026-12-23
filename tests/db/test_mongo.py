@@ -3,6 +3,8 @@ import importlib
 import os
 from unittest.mock import patch, MagicMock
 
+import pytest
+
 # The real .env is loaded into os.environ when app.main is imported via conftest,
 # so every test must explicitly control all mongo-related vars.
 MONGO_VARS = [
@@ -13,6 +15,14 @@ MONGO_VARS = [
     "MONGO_USERNAME",
     "MONGO_PASSWORD",
 ]
+
+
+@pytest.fixture(autouse=True)
+def no_real_sync_client():
+    # Patched at the source: reload() re-imports MongoClient into app.db.mongo,
+    # which would undo a patch on the module and open real connections.
+    with patch("pymongo.MongoClient"):
+        yield
 
 
 def _mongo_env(**overrides):

@@ -66,7 +66,7 @@ def test_reclaim_returns_empty_when_redis_fails(mocker):
 
 def test_process_job_marks_failed_and_acknowledges_after_retries(mocker):
     mocker.patch.object(worker, "MAX_ATTEMPTS", 2)
-    mocker.patch("app.worker.time.sleep")
+    mocker.patch.object(worker, "time").sleep
     save_status = mocker.patch.object(worker, "save_job_status")
     acknowledge = mocker.patch.object(worker, "_acknowledge")
     mocker.patch.object(
@@ -90,7 +90,7 @@ def test_process_job_marks_failed_and_acknowledges_after_retries(mocker):
 
 def test_process_job_retries_before_failing(mocker):
     mocker.patch.object(worker, "MAX_ATTEMPTS", 3)
-    sleep = mocker.patch("app.worker.time.sleep")
+    sleep = mocker.patch.object(worker, "time").sleep
     mocker.patch.object(worker, "save_job_status")
     mocker.patch.object(worker, "_acknowledge")
     extract = mocker.patch.object(
