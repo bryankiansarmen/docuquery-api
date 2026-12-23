@@ -296,16 +296,18 @@ def semantic_hit(**overrides):
     return {**hit, **overrides}
 
 
-@pytest.mark.parametrize("asked,score,hit", [
-    ("What was revenue in 2023?", 0.96, True),
-    ("What was revenue in 2023?", 0.95, True),    # equal to the minimum score
-    ("What was revenue in 2023?", 0.94, False),   # below the minimum score
-    ("What was revenue in 2024?", 0.99, False),   # different numbers
-    ("What was revenue?", 0.99, False),           # number dropped
+@pytest.mark.parametrize("stored,asked,score,hit", [
+    ("Revenue in 2023?", "What was revenue in 2023?", 0.96, True),
+    ("Revenue in 2023?", "What was revenue in 2023?", 0.95, True),    # equal to the minimum score
+    ("Revenue in 2023?", "What was revenue in 2023?", 0.94, False),   # below the minimum score
+    ("Revenue in 2023?", "What was revenue in 2024?", 0.99, False),   # different numbers
+    ("Revenue in 2023?", "What was revenue?", 0.99, False),           # number dropped
+    ("What is in section 1.2?", "What is in section 2.1?", 0.99, False),
+    ("Why did it grow 3.5%?", "Why did it grow 5.3%?", 0.99, False),
 ])
-def test_semantic_cache_requires_a_close_match(mocker, asked, score, hit):
+def test_semantic_cache_requires_a_close_match(mocker, stored, asked, score, hit):
     index = mocker.patch.object(pinecone_vector, "get_index").return_value
-    index.search.return_value = [semantic_hit(_score=score)]
+    index.search.return_value = [semantic_hit(_score=score, question=stored)]
     result = get_semantic_question_cache(asked, "d", "org", dense=[0.5] * 1024)
     assert (result == {"answer": "5M", "sources": [{"page": 2, "excerpt": "x"}]}) is hit
     assert (result is None) is not hit
@@ -332,12 +334,15 @@ def test_semantic_cache_reads_unusable_sources_as_empty(mocker, sources):
     assert result == {"answer": "5M", "sources": []}
 
 
-@pytest.mark.parametrize("overrides", [{"text": None}, {"text": 5}, {"question": None}])
+@pytest.mark.parametrize("overrides", [{"text": None}, {"text": 5}, {"question": None}, {"question": 5}])
 def test_semantic_cache_treats_malformed_entries_as_a_miss(mocker, overrides):
     index = mocker.patch.object(pinecone_vector, "get_index").return_value
     index.search.return_value = [semantic_hit(**overrides)]
+    log = mocker.patch.object(pinecone_vector, "logger")
 
     assert get_semantic_question_cache("Revenue in 2023?", "d", "org", dense=[0.5] * 1024) is None
+    # A bad record is an ordinary miss, not something that looks like an outage.
+    log.error.assert_not_called()
 
 
 def test_semantic_cache_lookup_is_scoped_and_reuses_a_given_embedding(mocker):

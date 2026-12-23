@@ -152,7 +152,8 @@ def search_document_chunks(question, tenant_id=None, n=8, document_id=None, dens
 
 
 def _numbers(text):
-    return set(re.findall(r"\d+", text))
+    # Whole figures, so that 3.5 and 5.3 (or section 1.2 and 2.1) stay different.
+    return set(re.findall(r"\d+(?:[.,]\d+)*", text))
 
 
 def _load_sources(value):
@@ -185,8 +186,10 @@ def get_semantic_question_cache(question, document_id, tenant_id=None, dense=Non
         created_at = hit.get("created_at")
         if created_at is not None and time.time() - created_at > SEMANTIC_CACHE_TTL_SECONDS:
             return None
+        if not isinstance(hit["text"], str) or not isinstance(hit["question"], str):
+            return None
         # Close embeddings can still ask about another year or figure.
-        if _numbers(question) != _numbers(hit["question"]) or not isinstance(hit["text"], str):
+        if _numbers(question) != _numbers(hit["question"]):
             return None
         return {"answer": hit["text"], "sources": _load_sources(hit.get("sources"))}
     except Exception as error:
