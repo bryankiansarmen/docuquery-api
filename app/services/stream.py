@@ -59,9 +59,14 @@ def create_consumer_group():
 
 def get_job_status(job_id: str) -> dict | None:
     if not redis_client:
-        return None
+        logger.warning("Redis unavailable, cannot read job status")
+        raise StorageUnavailable("Redis client not initialized")
 
-    value = redis_client.get(f"job:{job_id}")
+    try:
+        value = redis_client.get(f"job:{job_id}")
+    except Exception as e:
+        logger.error(f"Failed to read job status: {e}")
+        raise StorageUnavailable("Failed to read job status") from e
 
     return json.loads(value) if value else None
 

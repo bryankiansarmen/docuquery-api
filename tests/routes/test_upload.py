@@ -179,3 +179,24 @@ def test_upload_when_redis_call_fails_returns_503(client, mock_redis):
                            headers={"X-API-Key": "test-api-key"})
     assert response.status_code == 503
     assert response.json() == {"detail": "Document storage is temporarily unavailable"}
+
+
+OUTAGE = {"detail": "Document storage is temporarily unavailable"}
+
+
+def test_upload_status_without_redis_returns_503(client, mocker):
+    mocker.patch("app.services.stream.redis_client", None)
+    response = client.get("/upload/status/job-1", headers={"X-API-Key": "test-api-key"})
+    assert (response.status_code, response.json()) == (503, OUTAGE)
+
+
+def test_upload_status_when_redis_call_fails_returns_503(client, mock_redis):
+    mock_redis.get.side_effect = Exception("redis down")
+    response = client.get("/upload/status/job-1", headers={"X-API-Key": "test-api-key"})
+    assert (response.status_code, response.json()) == (503, OUTAGE)
+
+
+def test_upload_status_for_absent_job_stays_404(client, mock_redis):
+    mock_redis.get.return_value = None
+    response = client.get("/upload/status/job-1", headers={"X-API-Key": "test-api-key"})
+    assert response.status_code == 404
