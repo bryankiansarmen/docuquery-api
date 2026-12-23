@@ -1,5 +1,7 @@
 import hashlib
+import json
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -11,22 +13,37 @@ load_dotenv()
 
 from app.clients.openrouter import OPENROUTER_EMBEDDING_MODEL, embed_texts
 from app.db.pinecone import DENSE_MODEL, batches, get_index, make_document
+from app.services.cache import is_source_list
 
 NAMESPACE_PREFIX = os.getenv("PINECONE_NAMESPACE_PREFIX", "")
 if not NAMESPACE_PREFIX.startswith("pc_sparse_v0_"):
     raise ValueError("PINECONE_NAMESPACE_PREFIX must start with 'pc_sparse_v0_'")
 
 SEMANTIC_CACHE_TTL_SECONDS = int(os.getenv("SEMANTIC_CACHE_TTL_SECONDS", str(30 * 86400)))
+SEMANTIC_CACHE_MIN_SCORE = float(os.getenv("SEMANTIC_CACHE_MIN_SCORE", "0.95"))
 
 
 class VectorSearchError(RuntimeError):
     """Raised when the vector store cannot answer a search request."""
 
 
-def _embed(texts, input_type="passage"):
+def _embed_dense(texts):
     if OPENROUTER_EMBEDDING_MODEL != DENSE_MODEL:
         raise ValueError("Configured dense model differs from the verified index")
-    dense = embed_texts(texts, model=DENSE_MODEL)
+    return embed_texts(texts, model=DENSE_MODEL)
+
+
+def embed_question(text: str) -> list[float]:
+    try:
+        return _embed_dense([text])[0]
+    except Exception as error:
+        logger.error("Question embedding failed ({})", type(error).__name__)
+        raise VectorSearchError("Document search is temporarily unavailable") from error
+
+
+def _embed(texts, input_type="passage", dense=None):
+    if dense is None:
+        dense = _embed_dense(texts)
     sparse = get_index().embed_sparse(texts, input_type)
     if len(dense) != len(texts) or len(sparse) != len(texts):
         raise ValueError("Embedding response count mismatch")
@@ -62,6 +79,12 @@ def grouped_ranks(dense_hits, sparse_hits, n, dedupe=True):
     return selected[:n]
 
 
+def _page(doc):
+    # Older records have no page, and Pinecone may return numbers as floats.
+    page = doc.get("page")
+    return None if page is None else int(page)
+
+
 def ranked_chunks(index, namespace, dense, sparse, n, document_id):
     where = {"document_id": {"$eq": document_id}} if document_id else None
     with ThreadPoolExecutor(max_workers=1) as worker:
@@ -73,10 +96,11 @@ def ranked_chunks(index, namespace, dense, sparse, n, document_id):
     ranked = grouped_ranks(dense_hits, sparse_hits, n, dedupe=not document_id)
     if not ranked:
         return []
-    docs = index.fetch(namespace, [rid for rid, _ in ranked], ["text", "document_id"])
+    docs = index.fetch(namespace, [rid for rid, _ in ranked], ["text", "document_id", "page"])
     if document_id and any(docs[rid]["document_id"] != document_id for rid, _ in ranked):
         raise RuntimeError("Retrieved chunk outside requested document")
-    return [{"id": rid, "score": score, "text": docs[rid]["text"]} for rid, score in ranked]
+    return [{"id": rid, "score": score, "text": docs[rid]["text"], "page": _page(docs[rid])}
+            for rid, score in ranked]
 
 
 def tenant_namespace(collection, tenant_id):
@@ -116,22 +140,33 @@ def store_document_chunks(chunks, file_name, document_id=None, tenant_id=None):
         return False
 
 
-def search_document_chunks(question, tenant_id=None, n=5, document_id=None):
+def search_document_chunks(question, tenant_id=None, n=8, document_id=None, dense=None):
     try:
-        dense, sparse = _embed([question], "query")[0]
+        dense, sparse = _embed([question], "query", None if dense is None else [dense])[0]
         rows = ranked_chunks(get_index(), tenant_namespace("documents", tenant_id),
                              dense, sparse, n, document_id)
-        return [row["text"] for row in rows]
+        return [{"text": row["text"], "page": row["page"]} for row in rows]
     except Exception as error:
         logger.error("Pinecone search failed ({})", type(error).__name__)
         raise VectorSearchError("Document search is temporarily unavailable") from error
 
 
-def get_semantic_question_cache(question, document_id, tenant_id=None, threshold=0.3):
+def _numbers(text):
+    return set(re.findall(r"\d+", text))
+
+
+def _load_sources(value):
     try:
-        if OPENROUTER_EMBEDDING_MODEL != DENSE_MODEL:
-            raise ValueError("Configured dense model differs from the verified index")
-        dense = embed_texts([question], model=DENSE_MODEL)[0]
+        sources = json.loads(value)
+    except (TypeError, ValueError):
+        return []
+    return sources if is_source_list(sources) else []
+
+
+def get_semantic_question_cache(question, document_id, tenant_id=None, dense=None):
+    try:
+        if dense is None:
+            dense = _embed_dense([question])[0]
         cutoff = int(time.time()) - SEMANTIC_CACHE_TTL_SECONDS
         hits = get_index().search(
             tenant_namespace("semantic_cache", tenant_id),
@@ -142,27 +177,31 @@ def get_semantic_question_cache(question, document_id, tenant_id=None, threshold
                 {"document_id": {"$eq": document_id}},
                 {"created_at": {"$gte": cutoff}},
             ]},
-            ["document_id", "source", "question", "text", "created_at"],
+            ["document_id", "source", "question", "text", "created_at", "sources"],
         )
-        if not hits or hits[0]["_score"] <= 1 - threshold:
+        if not hits or hits[0]["_score"] < SEMANTIC_CACHE_MIN_SCORE:
             return None
         hit = hits[0]
         created_at = hit.get("created_at")
         if created_at is not None and time.time() - created_at > SEMANTIC_CACHE_TTL_SECONDS:
             return None
-        return {"answer": hit["text"], "metadata": {"source": hit["source"], "question": hit["question"]}}
+        # Close embeddings can still ask about another year or figure.
+        if _numbers(question) != _numbers(hit["question"]) or not isinstance(hit["text"], str):
+            return None
+        return {"answer": hit["text"], "sources": _load_sources(hit.get("sources"))}
     except Exception as error:
         logger.error("Pinecone semantic lookup failed ({})", type(error).__name__)
         return None
 
 
-def save_semantic_question_cache(question, answer, file_name, document_id, tenant_id=None):
+def save_semantic_question_cache(question, answer, file_name, document_id, tenant_id=None,
+                                 sources=None, dense=None):
     try:
         cache_id = hashlib.sha256(f"{question}{document_id}{tenant_id or ''}".encode()).hexdigest()
         # Match questions against questions. The answer stays in ``text`` (what
         # the cache returns); the vector is built from the question that
         # produced it, so a paraphrase can find it later.
-        dense, sparse = _embed([question])[0]
+        dense, sparse = _embed([question], dense=None if dense is None else [dense])[0]
         doc = make_document(
             cache_id,
             answer,
@@ -171,6 +210,8 @@ def save_semantic_question_cache(question, answer, file_name, document_id, tenan
                 "source": file_name,
                 "document_id": document_id,
                 "created_at": int(time.time()),
+                # Records only allow flat metadata.
+                "sources": json.dumps(sources or []),
             },
             dense,
             sparse,

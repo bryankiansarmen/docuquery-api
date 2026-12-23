@@ -88,9 +88,13 @@ def test_filtered_retrieval_returns_only_passage_text(mocker):
     index.search.return_value = [{"_id": "chunk", "document_id": "d"}]
     index.fetch.return_value = {"chunk": doc}
 
-    assert pinecone_vector.search_document_chunks("leave?", "org", 1, "d") == ["leave policy"]
-    embed.assert_called_once_with(["leave?"], "query")
-    index.fetch.assert_called_once_with("pc_sparse_v0_test_documents_org", ["chunk"], ["text", "document_id"])
+    assert pinecone_vector.search_document_chunks("leave?", "org", 1, "d") == [
+        {"text": "leave policy", "page": 1}
+    ]
+    embed.assert_called_once_with(["leave?"], "query", None)
+    index.fetch.assert_called_once_with(
+        "pc_sparse_v0_test_documents_org", ["chunk"], ["text", "document_id", "page"]
+    )
     index.fetch.return_value = {"chunk": {**doc, "document_id": "another-document"}}
     with pytest.raises(pinecone_vector.VectorSearchError):
         pinecone_vector.search_document_chunks("leave?", "org", 1, "d")
@@ -112,6 +116,68 @@ def test_document_scoped_search_keeps_multiple_chunks_from_one_document(mocker):
     chunks = pinecone_vector.search_document_chunks("leave?", "org", 5, "d")
 
     assert len(chunks) == 5
+
+
+def one_hit_index(mocker, stored):
+    index = mocker.patch.object(pinecone_vector, "get_index").return_value
+    index.search.return_value = [{"_id": "chunk", "document_id": "d"}]
+    index.fetch.return_value = {"chunk": stored}
+    index.embed_sparse.return_value = [{"indices": [1], "values": [0.5]}]
+    return index
+
+
+def test_search_returns_page_none_for_older_chunks(mocker):
+    one_hit_index(mocker, {"text": "leave policy", "document_id": "d"})
+
+    result = pinecone_vector.search_document_chunks("leave?", "org", document_id="d", dense=[0.1] * 1024)
+
+    assert result == [{"text": "leave policy", "page": None}]
+
+
+def test_search_returns_float_pages_as_integers(mocker):
+    one_hit_index(mocker, {"text": "leave policy", "document_id": "d", "page": 3.0})
+
+    result = pinecone_vector.search_document_chunks("leave?", "org", document_id="d", dense=[0.1] * 1024)
+
+    assert result[0]["page"] == 3
+    assert type(result[0]["page"]) is int
+
+
+def test_search_reuses_a_given_embedding(mocker):
+    index = one_hit_index(mocker, {"text": "leave policy", "document_id": "d"})
+    embed_texts = mocker.patch.object(pinecone_vector, "embed_texts")
+
+    pinecone_vector.search_document_chunks("leave?", "org", document_id="d", dense=[0.1] * 1024)
+
+    embed_texts.assert_not_called()
+    index.embed_sparse.assert_called_once_with(["leave?"], "query")
+    dense_queries = [c.args[2] for c in index.search.call_args_list if c.args[1] == "embedding"]
+    assert dense_queries == [[0.1] * 1024]
+
+
+def test_search_returns_eight_chunks_by_default(mocker):
+    index = mocker.patch.object(pinecone_vector, "get_index").return_value
+    index.search.return_value = [{"_id": f"chunk-{i}", "document_id": "d"} for i in range(10)]
+    index.fetch.return_value = {f"chunk-{i}": {"text": "t", "document_id": "d"} for i in range(10)}
+    index.embed_sparse.return_value = [{"indices": [1], "values": [0.5]}]
+
+    result = pinecone_vector.search_document_chunks("leave?", "org", document_id="d", dense=[0.1] * 1024)
+
+    assert len(result) == 8
+
+
+def test_embed_question_returns_the_dense_vector(mocker):
+    embed = mocker.patch.object(pinecone_vector, "embed_texts", return_value=[[0.1] * 1024])
+
+    assert pinecone_vector.embed_question("leave?") == [0.1] * 1024
+    embed.assert_called_once_with(["leave?"], model="baai/bge-m3")
+
+
+def test_embed_question_failure_raises_search_error(mocker):
+    mocker.patch.object(pinecone_vector, "embed_texts", side_effect=RuntimeError("boom"))
+
+    with pytest.raises(pinecone_vector.VectorSearchError):
+        pinecone_vector.embed_question("leave?")
 
 
 def test_search_failure_is_not_silently_empty(mocker):
@@ -224,17 +290,68 @@ def test_rest_delete_sends_ids_or_filter(monkeypatch):
             index.delete("documents_org1")
 
 
-def test_cache_threshold_and_document_filter(mocker):
-    mocker.patch("app.services.pinecone_vector.embed_texts", return_value=[[0.5] * 1024])
-    index = mocker.patch("app.services.pinecone_vector.get_index").return_value
-    hit = {"_score": 0.7, "text": "answer", "question": "old", "source": "file", "document_id": "doc-1"}
+def semantic_hit(**overrides):
+    hit = {"_score": 0.96, "text": "5M", "source": "f", "document_id": "d",
+           "question": "Revenue in 2023?", "sources": '[{"page": 2, "excerpt": "x"}]'}
+    return {**hit, **overrides}
+
+
+@pytest.mark.parametrize("asked,score,hit", [
+    ("What was revenue in 2023?", 0.96, True),
+    ("What was revenue in 2023?", 0.95, True),    # equal to the minimum score
+    ("What was revenue in 2023?", 0.94, False),   # below the minimum score
+    ("What was revenue in 2024?", 0.99, False),   # different numbers
+    ("What was revenue?", 0.99, False),           # number dropped
+])
+def test_semantic_cache_requires_a_close_match(mocker, asked, score, hit):
+    index = mocker.patch.object(pinecone_vector, "get_index").return_value
+    index.search.return_value = [semantic_hit(_score=score)]
+    result = get_semantic_question_cache(asked, "d", "org", dense=[0.5] * 1024)
+    assert (result == {"answer": "5M", "sources": [{"page": 2, "excerpt": "x"}]}) is hit
+    assert (result is None) is not hit
+
+
+def test_semantic_cache_minimum_score_is_configurable(mocker):
+    mocker.patch.object(pinecone_vector, "SEMANTIC_CACHE_MIN_SCORE", 0.5)
+    index = mocker.patch.object(pinecone_vector, "get_index").return_value
+    index.search.return_value = [semantic_hit(_score=0.6)]
+
+    assert get_semantic_question_cache("Revenue in 2023?", "d", "org", dense=[0.5] * 1024)
+
+
+@pytest.mark.parametrize("sources", [None, "not json", '{"page": 2}', '["x"]', "3", 7])
+def test_semantic_cache_reads_unusable_sources_as_empty(mocker, sources):
+    index = mocker.patch.object(pinecone_vector, "get_index").return_value
+    hit = semantic_hit(sources=sources)
+    if sources is None:
+        del hit["sources"]
     index.search.return_value = [hit]
-    assert get_semantic_question_cache("new", "doc-1", "org") is None
-    hit["_score"] = 0.71
-    assert get_semantic_question_cache("new", "doc-1", "org")["answer"] == "answer"
-    assert index.search.call_args.args[0] == "pc_sparse_v0_test_semantic_cache_org"
-    where = index.search.call_args.args[4]
-    assert {"document_id": {"$eq": "doc-1"}} in where["$and"]
+
+    result = get_semantic_question_cache("Revenue in 2023?", "d", "org", dense=[0.5] * 1024)
+
+    assert result == {"answer": "5M", "sources": []}
+
+
+@pytest.mark.parametrize("overrides", [{"text": None}, {"text": 5}, {"question": None}])
+def test_semantic_cache_treats_malformed_entries_as_a_miss(mocker, overrides):
+    index = mocker.patch.object(pinecone_vector, "get_index").return_value
+    index.search.return_value = [semantic_hit(**overrides)]
+
+    assert get_semantic_question_cache("Revenue in 2023?", "d", "org", dense=[0.5] * 1024) is None
+
+
+def test_semantic_cache_lookup_is_scoped_and_reuses_a_given_embedding(mocker):
+    embed_texts = mocker.patch.object(pinecone_vector, "embed_texts")
+    index = mocker.patch.object(pinecone_vector, "get_index").return_value
+    index.search.return_value = [semantic_hit()]
+
+    assert get_semantic_question_cache("Revenue in 2023?", "d", "org", dense=[0.5] * 1024)
+
+    embed_texts.assert_not_called()
+    namespace, field, vector, _, where, fields = index.search.call_args.args
+    assert (namespace, field, vector) == ("pc_sparse_v0_test_semantic_cache_org", "embedding", [0.5] * 1024)
+    assert "sources" in fields
+    assert {"document_id": {"$eq": "d"}} in where["$and"]
     created_filter = next(clause for clause in where["$and"] if "created_at" in clause)
     assert created_filter["created_at"]["$gte"] > 0
 
@@ -243,7 +360,7 @@ def test_semantic_cache_expires_old_answers(mocker):
     mocker.patch("app.services.pinecone_vector.embed_texts", return_value=[[0.5] * 1024])
     index = mocker.patch("app.services.pinecone_vector.get_index").return_value
     index.search.return_value = [{
-        "_score": 0.9,
+        "_score": 0.99,
         "text": "stale answer",
         "question": "old",
         "source": "file",
@@ -270,10 +387,28 @@ def test_semantic_cache_write_uses_the_tenant_namespace(mocker):
     assert docs[0]["source"] == "file.pdf"
     assert docs[0]["document_id"] == "doc-1"
     assert docs[0]["created_at"] > 0
+    assert docs[0]["sources"] == "[]"
     # Expired entries for this document are purged on write.
     delete_namespace = index.delete.call_args.args[0]
     assert delete_namespace == namespace
     assert index.delete.call_args.kwargs["filter"]["$and"][0] == {"document_id": {"$eq": "doc-1"}}
+
+
+def test_semantic_cache_write_stores_sources_and_reuses_a_given_embedding(mocker):
+    index = mocker.patch.object(pinecone_vector, "get_index").return_value
+    embed_texts = mocker.patch.object(pinecone_vector, "embed_texts")
+    index.embed_sparse.return_value = [{"indices": [1], "values": [0.5]}]
+    sources = [{"page": 2, "excerpt": "x"}]
+
+    pinecone_vector.save_semantic_question_cache(
+        "question", "answer", "file.pdf", "doc-1", "org", sources=sources, dense=[0.1] * 1024
+    )
+
+    embed_texts.assert_not_called()
+    namespace, docs = index.upsert.call_args.args
+    assert namespace == "pc_sparse_v0_test_semantic_cache_org"
+    assert docs[0]["embedding"] == [0.1] * 1024
+    assert json.loads(docs[0]["sources"]) == sources
 
 
 def test_worker_and_ask_share_the_pinecone_adapter():

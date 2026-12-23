@@ -16,15 +16,23 @@ def _dumps(value) -> str:
 
 
 def create_answer_key(question: str, document_id: str, tenant_id: str | None = None) -> str:
+    # "v2" keeps entries from the older string format from ever being read.
     return hashlib.sha256(
-        f"{question}{document_id}{tenant_id or DEFAULT_TENANT}".encode()
+        json.dumps(["v2", tenant_id or DEFAULT_TENANT, document_id, question]).encode()
     ).hexdigest()
 
-def get_answer_cache(key: str):
+def is_source_list(value) -> bool:
+    return isinstance(value, list) and all(isinstance(item, dict) for item in value)
+
+def get_answer_cache(key: str) -> dict | None:
     if not redis_client: return None
     try:
         value = redis_client.get(key)
-        return json.loads(value) if value else None
+        cached = json.loads(value) if value else None
+        if (isinstance(cached, dict) and isinstance(cached.get("answer"), str)
+                and is_source_list(cached.get("sources"))):
+            return cached
+        return None
     except Exception as e:
         logger.error(f"Redis cache read error: {e}")
         return None
