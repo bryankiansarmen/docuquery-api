@@ -3,7 +3,13 @@ from unittest.mock import MagicMock
 import pymupdf
 import pytest
 
-from app.services.pdf import chunk_text, extract_text_from_pdf, UnreadablePdf, MAX_CHUNK_BYTES
+from app.services.pdf import (
+    MAX_CHUNK_BYTES,
+    UnreadablePdf,
+    chunk_pages,
+    chunk_text,
+    extract_pages_from_pdf,
+)
 
 def test_max_chunk_bytes_within_store_limit():
     assert MAX_CHUNK_BYTES <= 40_000
@@ -62,7 +68,7 @@ def test_chunk_text_overlap_preserves_context():
 def test_chunk_text_overlap_never_exceeds_max_bytes():
     # Long lines leave the overlap with no room for the next piece. The oldest
     # overlap lines must be dropped rather than producing an oversized chunk.
-    text = ("x" * 15990 + "\n") * 4
+    text = ("x" * 1990 + "\n") * 4
 
     chunks = chunk_text(text)
 
@@ -73,7 +79,29 @@ def test_chunk_text_overlap_never_exceeds_max_bytes():
 def test_chunk_text_empty():
     assert chunk_text("") == []
 
-def test_extract_text_from_pdf(mocker):
+def test_chunk_pages_numbers_pages_and_skips_blank_ones():
+    chunks = chunk_pages(["first", "  \n", "third"])
+    assert chunks == [{"index": 0, "text": "first", "page": 1},
+                      {"index": 1, "text": "third", "page": 3}]
+
+def test_chunk_pages_keeps_indexes_unique_when_a_page_splits():
+    chunks = chunk_pages(["word " * 1000, "end"])
+    assert [c["index"] for c in chunks] == list(range(len(chunks)))
+    assert chunks[-1]["page"] == 2
+    assert all(len(c["text"].encode()) <= 2000 for c in chunks)
+
+@pytest.mark.parametrize(
+    "page",
+    ["\u20ac" * 3000, "\u00e9t\u00e9 \U0001f600 " * 600, ("\u65e5" * 300 + "\n") * 8],
+    ids=["unbroken-token", "long-line", "many-lines"],
+)
+def test_chunk_pages_limits_multi_byte_text_by_bytes(page):
+    chunks = chunk_pages([page])
+
+    assert len(chunks) > 1
+    assert all(len(c["text"].encode("utf-8")) <= 2000 for c in chunks)
+
+def test_extract_pages_from_pdf(mocker):
     mock_doc = MagicMock()
     mock_doc.needs_pass = False
     mock_page_1 = MagicMock()
@@ -81,17 +109,15 @@ def test_extract_text_from_pdf(mocker):
     mock_page_2 = MagicMock()
     mock_page_2.get_text.return_value = "Page 2 Text."
 
-    # Mock pymupdf Document iterator behavior and length
+    # Mock pymupdf Document iterator behavior
     mock_doc.__iter__.return_value = [mock_page_1, mock_page_2]
-    mock_doc.__len__.return_value = 2
 
     mock_pymupdf = mocker.patch("app.services.pdf.pymupdf")
     mock_pymupdf.open.return_value = mock_doc
 
-    text, page_count = extract_text_from_pdf(b"fake-bytes")
+    pages = extract_pages_from_pdf(b"fake-bytes")
 
-    assert text == "Page 1 Text. Page 2 Text."
-    assert page_count == 2
+    assert pages == ["Page 1 Text. ", "Page 2 Text."]
     mock_pymupdf.open.assert_called_once_with(stream=b"fake-bytes", filetype="pdf")
     mock_doc.close.assert_called_once()
 
@@ -122,9 +148,35 @@ def _pdf_bytes(text: str = "", **save_options) -> bytes:
 )
 def test_unreadable_pdf_has_a_user_safe_reason(file_bytes, message):
     with pytest.raises(UnreadablePdf) as raised:
-        extract_text_from_pdf(file_bytes)
+        extract_pages_from_pdf(file_bytes)
 
     assert str(raised.value) == message
+
+def test_blank_pages_are_kept_so_page_numbers_stay_correct():
+    with pymupdf.open() as document:
+        document.new_page()
+        document.new_page().insert_text((72, 72), "second")
+        file_bytes = document.tobytes()
+
+    assert extract_pages_from_pdf(file_bytes) == ["", "second\n"]
+
+def test_truncated_pdf_is_reported_as_unreadable_not_as_a_scan():
+    # An embedded font sits ahead of the page text, so half the file still
+    # opens (after repair) but has lost every word.
+    with pymupdf.open() as document:
+        page = document.new_page()
+        page.insert_font(fontname="F0", fontbuffer=pymupdf.Font("helv").buffer)
+        page.insert_text((72, 72), "Annual leave is twenty days.", fontname="F0")
+        file_bytes = document.tobytes()
+    truncated = file_bytes[: len(file_bytes) // 2]
+    with pymupdf.open(stream=truncated, filetype="pdf") as document:
+        assert document.is_repaired
+    assert "Annual leave" in extract_pages_from_pdf(file_bytes)[0]
+
+    with pytest.raises(UnreadablePdf) as raised:
+        extract_pages_from_pdf(truncated)
+
+    assert str(raised.value) == "This file could not be read as a PDF."
 
 def test_document_is_closed_when_reading_a_page_fails(mocker):
     mock_doc = MagicMock()
@@ -133,6 +185,6 @@ def test_document_is_closed_when_reading_a_page_fails(mocker):
     mocker.patch("app.services.pdf.pymupdf").open.return_value = mock_doc
 
     with pytest.raises(RuntimeError):
-        extract_text_from_pdf(b"fake-bytes")
+        extract_pages_from_pdf(b"fake-bytes")
 
     mock_doc.close.assert_called_once()

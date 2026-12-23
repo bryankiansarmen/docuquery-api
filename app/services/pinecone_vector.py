@@ -90,7 +90,9 @@ def store_document_chunks(chunks, file_name, document_id=None, tenant_id=None):
         source_id = document_id or file_name
         for start in range(0, len(chunks), 32):
             part = chunks[start:start + 32]
-            ids = [f"{source_id}-{c['index']}" for c in part]
+            # "v2" keeps new ids apart from older, larger chunks, which the
+            # existence check below would otherwise keep in place.
+            ids = [f"{source_id}-v2-{c['index']}" for c in part]
             try:
                 existing = index.fetch(namespace, ids, ["document_id"])
             except httpx.HTTPStatusError as error:
@@ -103,7 +105,8 @@ def store_document_chunks(chunks, file_name, document_id=None, tenant_id=None):
                 continue
             vectors = _embed([c["text"] for _, c in pending])
             docs = (make_document(rid, c["text"], {"document_id": source_id, "source": file_name,
-                                                   "chunk_index": c["index"]}, dense, sparse)
+                                                   "chunk_index": c["index"], "page": c["page"]},
+                                  dense, sparse)
                     for (rid, c), (dense, sparse) in zip(pending, vectors, strict=True))
             for batch in batches(docs):
                 index.upsert(namespace, batch)

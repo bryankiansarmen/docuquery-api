@@ -9,7 +9,7 @@ from app.services.stream import (
     save_job_status,
     create_consumer_group,
 )
-from app.services.pdf import extract_text_from_pdf, chunk_text, UnreadablePdf
+from app.services.pdf import extract_pages_from_pdf, chunk_pages, UnreadablePdf
 from app.services.pinecone_vector import store_document_chunks
 from app.services.document import save_document_metadata_sync
 from app.services.cache import save_document_metadata as save_redis_metadata
@@ -45,8 +45,8 @@ def process_job(message_id: str, data: dict) -> bool:
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
             file_bytes = base64.b64decode(data["file_bytes"])
-            content, page_count = extract_text_from_pdf(file_bytes)
-            chunks = chunk_text(content)
+            pages = extract_pages_from_pdf(file_bytes)
+            chunks = chunk_pages(pages)
             if not chunks:
                 raise ValueError("No text chunks could be extracted from PDF")
 
@@ -56,7 +56,7 @@ def process_job(message_id: str, data: dict) -> bool:
             metadata = DocumentMetadata(
                 document_id=document_id,
                 file_name=file_name,
-                page_count=page_count,
+                page_count=len(pages),
                 chunk_count=len(chunks),
                 user_id=tenant_id,
             )
@@ -76,7 +76,8 @@ def process_job(message_id: str, data: dict) -> bool:
             # Retrying cannot fix the file, and its message is safe to show.
             save_job_status(job_id, JobStatus.failed, str(e), tenant_id)
             _acknowledge(message_id)
-            logger.warning(f"Job {job_id} failed, unreadable PDF: {e}")
+            cause = f" (cause: {e.__cause__})" if e.__cause__ else ""
+            logger.warning(f"Job {job_id} failed, unreadable PDF: {e}{cause}")
             return False
         except Exception as e:
             last_error = e

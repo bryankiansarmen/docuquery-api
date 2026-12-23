@@ -1,8 +1,8 @@
 import pymupdf
 
-# Pinecone limits each record's metadata payload to 40 KB. We chunk well under
-# that limit to leave headroom for the source text and chunk metadata.
-MAX_CHUNK_BYTES = 16000
+# Small chunks keep retrieval precise and page references meaningful. This is
+# also well under Pinecone's 40 KB metadata limit per record.
+MAX_CHUNK_BYTES = 2000
 DEFAULT_OVERLAP_LINES = 2
 
 
@@ -10,7 +10,8 @@ class UnreadablePdf(ValueError):
     """A PDF that can never be processed; the message is safe to show users."""
 
 
-def extract_text_from_pdf(file_stream: bytes) -> tuple[str, int]:
+def extract_pages_from_pdf(file_stream: bytes) -> list[str]:
+    """Return the text of every page, keeping blank ones so positions match."""
     try:
         document = pymupdf.open(stream=file_stream, filetype="pdf")
     except Exception as error:
@@ -21,16 +22,19 @@ def extract_text_from_pdf(file_stream: bytes) -> tuple[str, int]:
             raise UnreadablePdf(
                 "This PDF is password-protected. Remove the password and upload it again."
             )
-        text = "".join(page.get_text() for page in document)
-        page_count = len(document)
+        pages = [page.get_text() for page in document]
+        is_repaired = document.is_repaired
     finally:
         document.close()
 
-    if not text.strip():
+    if not any(page.strip() for page in pages):
+        # A damaged file can be "repaired" into empty pages; it is not a scan.
+        if is_repaired:
+            raise UnreadablePdf("This file could not be read as a PDF.")
         raise UnreadablePdf(
             "This PDF has no selectable text. It may be a scanned document."
         )
-    return text, page_count
+    return pages
 
 
 def _split_long_line(line: str, max_bytes: int) -> list[str]:
@@ -124,4 +128,19 @@ def chunk_text(
             buffer_bytes += piece_bytes
 
     flush()
+    return chunks
+
+
+def chunk_pages(pages: list[str]) -> list[dict]:
+    """Chunk each page on its own, so every chunk belongs to one page.
+
+    Returns ``{"index": int, "text": str, "page": int}`` payloads. ``page``
+    starts at 1 and ``index`` is unique across the document.
+    """
+    chunks = []
+    for page_number, page in enumerate(pages, start=1):
+        if not page.strip():
+            continue
+        for chunk in chunk_text(page):
+            chunks.append({"index": len(chunks), "text": chunk["text"], "page": page_number})
     return chunks

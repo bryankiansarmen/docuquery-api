@@ -71,7 +71,7 @@ def test_process_job_marks_failed_and_acknowledges_after_retries(mocker):
     save_status = mocker.patch.object(worker, "save_job_status")
     acknowledge = mocker.patch.object(worker, "_acknowledge")
     mocker.patch.object(
-        worker, "extract_text_from_pdf", side_effect=ValueError("bad pdf")
+        worker, "extract_pages_from_pdf", side_effect=ValueError("bad pdf")
     )
     data = {
         "job_id": "j1",
@@ -95,7 +95,7 @@ def test_process_job_retries_before_failing(mocker):
     mocker.patch.object(worker, "save_job_status")
     mocker.patch.object(worker, "_acknowledge")
     extract = mocker.patch.object(
-        worker, "extract_text_from_pdf", side_effect=ValueError("bad pdf")
+        worker, "extract_pages_from_pdf", side_effect=ValueError("bad pdf")
     )
     data = {
         "job_id": "j1",
@@ -116,7 +116,7 @@ def _run_failing_job(mocker, error):
     mocker.patch.object(worker, "time")
     save_status = mocker.patch.object(worker, "save_job_status")
     acknowledge = mocker.patch.object(worker, "_acknowledge")
-    extract = mocker.patch.object(worker, "extract_text_from_pdf", side_effect=error)
+    extract = mocker.patch.object(worker, "extract_pages_from_pdf", side_effect=error)
     data = {
         "job_id": "j1",
         "file_name": "broken.pdf",
@@ -148,3 +148,14 @@ def test_unexpected_errors_are_not_shown_to_users(mocker):
     assert save_status.call_args.args[2] == (
         "Processing failed. Please try uploading the document again."
     )
+
+
+def test_open_failure_cause_is_logged_but_not_shown_to_users(mocker):
+    error = UnreadablePdf("This file could not be read as a PDF.")
+    error.__cause__ = RuntimeError("broken xref table")
+    log = mocker.patch.object(worker, "logger")
+
+    _, save_status = _run_failing_job(mocker, error)
+
+    assert "broken xref table" in log.warning.call_args.args[0]
+    assert save_status.call_args.args[2] == "This file could not be read as a PDF."

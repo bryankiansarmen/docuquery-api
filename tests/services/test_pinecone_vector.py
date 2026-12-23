@@ -10,7 +10,7 @@ from app.services.pinecone_vector import grouped_ranks, ranked_chunks, get_seman
 
 
 def document(rid="chunk"):
-    return make_document(rid, "leave policy", {"source": "handbook", "document_id": "d", "chunk_index": 0},
+    return make_document(rid, "leave policy", {"source": "handbook", "document_id": "d", "chunk_index": 0, "page": 1},
                          [0.125] * 1024, {"indices": [1, 7], "values": [0.3, 0.7]})
 
 
@@ -41,14 +41,15 @@ def test_rank_keeps_sparse_hits_when_dense_returns_nothing():
 
 def test_upload_retry_only_embeds_and_writes_missing_chunks(mocker):
     index = mocker.patch.object(pinecone_vector, "get_index").return_value
-    index.fetch.return_value = {"d-1": {"document_id": "d"}}
-    expected = document("d-0")
+    index.fetch.return_value = {"d-v2-1": {"document_id": "d"}}
+    expected = document("d-v2-0")
     dense = mocker.patch.object(pinecone_vector, "embed_texts", return_value=[expected["embedding"]])
     index.embed_sparse.return_value = [expected["sparse_embedding"]]
-    chunks = [{"index": 0, "text": "leave policy"}, {"index": 1, "text": "existing chunk"}]
+    chunks = [{"index": 0, "text": "leave policy", "page": 1},
+              {"index": 1, "text": "existing chunk", "page": 1}]
 
     assert pinecone_vector.store_document_chunks(chunks, "handbook", "d", "org")
-    index.fetch.assert_called_once_with("pc_sparse_v0_test_documents_org", ["d-0", "d-1"], ["document_id"])
+    index.fetch.assert_called_once_with("pc_sparse_v0_test_documents_org", ["d-v2-0", "d-v2-1"], ["document_id"])
     dense.assert_called_once_with(["leave policy"], model="baai/bge-m3")
     index.embed_sparse.assert_called_once_with(["leave policy"], "passage")
     index.upsert.assert_called_once_with("pc_sparse_v0_test_documents_org", [expected])
@@ -60,12 +61,12 @@ def test_upload_creates_a_namespace_on_first_write(mocker):
     index.fetch.side_effect = httpx.HTTPStatusError(
         "missing", request=request, response=httpx.Response(404, request=request)
     )
-    expected = document("d-0")
+    expected = document("d-v2-0")
     mocker.patch.object(pinecone_vector, "embed_texts", return_value=[expected["embedding"]])
     index.embed_sparse.return_value = [expected["sparse_embedding"]]
 
     assert pinecone_vector.store_document_chunks(
-        [{"index": 0, "text": "leave policy"}], "handbook", "d", "org"
+        [{"index": 0, "text": "leave policy", "page": 1}], "handbook", "d", "org"
     )
     index.upsert.assert_called_once_with("pc_sparse_v0_test_documents_org", [expected])
 
@@ -75,7 +76,7 @@ def test_upload_failure_is_reported(mocker):
     index.fetch.side_effect = RuntimeError("boom")
 
     assert not pinecone_vector.store_document_chunks(
-        [{"index": 0, "text": "leave policy"}], "handbook", "d", "org"
+        [{"index": 0, "text": "leave policy", "page": 1}], "handbook", "d", "org"
     )
 
 
