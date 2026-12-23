@@ -59,7 +59,7 @@ try:
 
     # Init Async
     mongo_client = AsyncIOMotorClient(
-        connection_url, serverSelectionTimeoutMS=5000, connectTimeoutMS=5000
+        connection_url, serverSelectionTimeoutMS=5000, connectTimeoutMS=5000, tz_aware=True
     )
     db = mongo_client[DATABASE_NAME]
     chat_history_collection = db["chat_history"]
@@ -67,7 +67,7 @@ try:
 
     # Init Sync
     mongo_client_sync = MongoClient(
-        connection_url, serverSelectionTimeoutMS=5000, connectTimeoutMS=5000
+        connection_url, serverSelectionTimeoutMS=5000, connectTimeoutMS=5000, tz_aware=True
     )
     db_sync = mongo_client_sync[DATABASE_NAME]
     document_metadata_collection_sync = db_sync["document_metadata"]

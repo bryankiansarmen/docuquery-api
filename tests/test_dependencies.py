@@ -98,6 +98,7 @@ def test_tenant_header_reaches_storage_scoping(mock_mongo):
 
     mock_find = MagicMock()
     mock_find.sort.return_value = mock_find
+    mock_find.limit.return_value = mock_find
     mock_find.to_list = AsyncMock(return_value=[])
     mock_mongo["document"].find.return_value = mock_find
 

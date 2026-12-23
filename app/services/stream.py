@@ -1,5 +1,6 @@
 import base64, json, os, uuid
 from app.db.redis import redis_client
+from app.errors import StorageUnavailable
 from loguru import logger
 
 STREAM_KEY = "docquery:upload_jobs"
@@ -20,18 +21,23 @@ def publish_upload_job(
     written immediately so status polling never 404s right after upload.
     """
     if not redis_client:
-        raise RuntimeError("Redis client not initialized")
+        logger.warning("Redis unavailable, cannot publish upload job")
+        raise StorageUnavailable("Redis client not initialized")
 
     job_id = str(uuid.uuid4())
-    redis_client.xadd(STREAM_KEY, {
-        "job_id": job_id,
-        "document_id": document_id,
-        "file_name": file_name,
-        "file_bytes": base64.b64encode(file_bytes).decode("ascii"),
-        "tenant_id": tenant_id or "default",
-    })
+    try:
+        redis_client.xadd(STREAM_KEY, {
+            "job_id": job_id,
+            "document_id": document_id,
+            "file_name": file_name,
+            "file_bytes": base64.b64encode(file_bytes).decode("ascii"),
+            "tenant_id": tenant_id or "default",
+        })
+        save_job_status(job_id, "pending", "Queued for processing", tenant_id)
+    except Exception as e:
+        logger.error(f"Failed to publish upload job: {e}")
+        raise StorageUnavailable("Failed to publish upload job") from e
 
-    save_job_status(job_id, "pending", "Queued for processing", tenant_id)
     logger.info(f"Published upload job: {job_id} for {file_name}")
 
     return job_id

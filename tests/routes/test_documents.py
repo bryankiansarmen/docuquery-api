@@ -35,3 +35,15 @@ def test_get_document_not_found(client, mocker, mock_mongo):
 
     assert response.status_code == 404
     assert "Document not found" in response.json()["detail"]
+
+KEY = {"X-API-Key": "test-api-key"}
+DETAIL = "Document storage is temporarily unavailable"
+
+def test_list_documents_reports_an_outage(client, mock_mongo):
+    mock_mongo["document"].find.side_effect = Exception("mongo down")
+    response = client.get("/documents", headers=KEY)
+    assert (response.status_code, response.json()["detail"]) == (503, DETAIL)
+
+def test_get_document_outage_is_not_a_404(client, mock_mongo):
+    mock_mongo["document"].find_one.side_effect = Exception("mongo down")
+    assert client.get("/documents/d", headers=KEY).status_code == 503

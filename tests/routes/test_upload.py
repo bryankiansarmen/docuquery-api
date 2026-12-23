@@ -164,3 +164,18 @@ def test_get_upload_status_hides_other_tenant(client, mocker):
     )
 
     assert response.status_code == 404
+
+
+def test_upload_without_redis_returns_503(client, mocker):
+    mocker.patch("app.services.stream.redis_client", None)
+    response = client.post("/upload", files={"file": ("a.pdf", b"%PDF")},
+                           headers={"X-API-Key": "test-api-key"})
+    assert response.status_code == 503
+
+
+def test_upload_when_redis_call_fails_returns_503(client, mock_redis):
+    mock_redis.xadd.side_effect = Exception("redis down")
+    response = client.post("/upload", files={"file": ("a.pdf", b"%PDF")},
+                           headers={"X-API-Key": "test-api-key"})
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Document storage is temporarily unavailable"}
