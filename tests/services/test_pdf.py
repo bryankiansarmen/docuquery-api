@@ -6,6 +6,7 @@ import pytest
 from app.services.pdf import (
     MAX_CHUNK_BYTES,
     UnreadablePdf,
+    _split_long_line,
     chunk_pages,
     chunk_text,
     extract_pages_from_pdf,
@@ -100,6 +101,29 @@ def test_chunk_pages_limits_multi_byte_text_by_bytes(page):
 
     assert len(chunks) > 1
     assert all(len(c["text"].encode("utf-8")) <= 2000 for c in chunks)
+
+def test_long_line_split_leaves_no_one_word_chunk():
+    line = "word " * 1000
+
+    chunks = chunk_pages([line])
+
+    assert all(len(c["text"].split()) > 1 for c in chunks)
+    assert all(len(c["text"].encode("utf-8")) <= 2000 for c in chunks)
+    pieces = _split_long_line(line, MAX_CHUNK_BYTES)
+    assert " ".join(pieces).split() == ["word"] * 1000
+
+def test_long_line_with_an_oversized_word_keeps_all_text_within_the_limit():
+    long_word = "x" * 30
+    line = f"alpha bravo charlie delta echo {long_word} foxtrot golf hotel india juliett"
+
+    pieces = _split_long_line(line, 20)
+
+    # Only the word that cannot fit on its own is cut.
+    assert pieces == ["alpha bravo charlie", "delta echo", "x" * 19, "x" * 11,
+                      "foxtrot golf hotel", "india juliett"]
+    assert "".join(pieces).replace(" ", "") == line.replace(" ", "")
+    chunks = chunk_text(line, max_bytes=20, overlap_lines=0)
+    assert all(len(c["text"].encode("utf-8")) <= 20 for c in chunks)
 
 def test_extract_pages_from_pdf(mocker):
     mock_doc = MagicMock()

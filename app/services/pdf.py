@@ -49,10 +49,13 @@ def _split_long_line(line: str, max_bytes: int) -> list[str]:
         if len(candidate.encode("utf-8")) + 1 > max_bytes:
             if current:
                 pieces.append(current)
-                current = ""
-            # A single word can itself exceed max_bytes; slice it by bytes.
             # Leave one byte for the newline added when the chunk is joined.
-            pieces.extend(_split_by_bytes(word, max(1, max_bytes - 1)))
+            if len(word.encode("utf-8")) + 1 <= max_bytes:
+                current = word
+            else:
+                # The word alone exceeds max_bytes; slice it by bytes.
+                pieces.extend(_split_by_bytes(word, max(1, max_bytes - 1)))
+                current = ""
         else:
             current = candidate
     if current:
