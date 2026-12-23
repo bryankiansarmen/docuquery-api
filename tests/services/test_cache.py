@@ -3,6 +3,7 @@ import json
 
 import pytest
 from datetime import datetime, timezone
+from app.errors import StorageUnavailable
 from app.services.cache import (
     create_answer_key, get_answer_cache, save_answer_cache,
     get_document_metadata, save_document_metadata, get_active_document
@@ -130,3 +131,17 @@ def test_get_active_document_miss(mock_redis):
 
     assert result is None
     mock_redis.get.assert_called_once_with("active_document:default")
+
+
+def test_get_active_document_without_redis_raises(mocker):
+    mocker.patch("app.services.cache.redis_client", None)
+
+    with pytest.raises(StorageUnavailable):
+        get_active_document()
+
+
+def test_get_active_document_when_redis_fails_raises(mock_redis):
+    mock_redis.get.side_effect = Exception("redis down")
+
+    with pytest.raises(StorageUnavailable):
+        get_active_document()

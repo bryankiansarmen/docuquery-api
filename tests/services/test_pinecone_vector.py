@@ -418,9 +418,9 @@ def test_semantic_cache_write_stores_sources_and_reuses_a_given_embedding(mocker
 
 def test_worker_and_ask_share_the_pinecone_adapter():
     from app import worker
-    from app.routes import ask
+    from app.services import answering
 
     assert worker.store_document_chunks is pinecone_vector.store_document_chunks
-    assert ask.search_document_chunks is pinecone_vector.search_document_chunks
-    assert ask.get_semantic_question_cache is pinecone_vector.get_semantic_question_cache
-    assert ask.save_semantic_question_cache is pinecone_vector.save_semantic_question_cache
+    assert answering.search_document_chunks is pinecone_vector.search_document_chunks
+    assert answering.get_semantic_question_cache is pinecone_vector.get_semantic_question_cache
+    assert answering.save_semantic_question_cache is pinecone_vector.save_semantic_question_cache

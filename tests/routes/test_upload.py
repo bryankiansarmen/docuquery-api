@@ -1,13 +1,5 @@
-import pytest
 from unittest.mock import AsyncMock
-from app.routes import upload
-from app.services import store as store_mod
 import hashlib
-
-@pytest.fixture(autouse=True)
-def clean_document_store():
-    # Reset internal memory state before each test
-    store_mod.DOCUMENT_STORE.clear()
 
 def test_upload_non_pdf(client):
     response = client.post(
@@ -18,33 +10,6 @@ def test_upload_non_pdf(client):
 
     assert response.status_code == 400
     assert "Only PDF files are supported" in response.json()["detail"]
-
-def test_upload_pdf_already_active_in_memory(client, mocker):
-    file_bytes = b"hello pdf"
-    document_id = hashlib.sha256(file_bytes).hexdigest()
-
-    store_mod.DOCUMENT_STORE.setdefault("default", {}).update({
-        "document_id": document_id,
-        "page_count": 5,
-        "chunk_count": 10
-    })
-    mocker.patch(
-        "app.routes.upload.get_document_metadata",
-        new_callable=AsyncMock,
-        return_value={"document_id": document_id, "file_name": "test.pdf"},
-    )
-
-    response = client.post(
-        "/upload",
-        files={"file": ("test.pdf", file_bytes)},
-        headers={"X-API-Key": "test-api-key"}
-    )
-
-    assert response.status_code == 200
-    data = response.json()
-    assert data["message"] == "Document already active"
-    assert data["status"] == "completed"
-    assert data["document_id"] == document_id
 
 def test_upload_pdf_already_in_redis(client, mocker):
     file_bytes = b"hello pdf"
@@ -73,9 +38,7 @@ def test_upload_pdf_already_in_redis(client, mocker):
     data = response.json()
     assert data["message"] == "Document already processed"
     assert data["status"] == "completed"
-
-    # Verify the tenant-scoped memory store was updated from cache
-    assert store_mod.DOCUMENT_STORE["default"]["document_id"] == document_id
+    assert data["document_id"] == document_id
 
 def test_upload_pdf_success_async_start(client, mocker):
     mocker.patch("app.routes.upload.get_redis_metadata", return_value=None)

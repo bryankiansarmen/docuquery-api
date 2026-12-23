@@ -76,6 +76,7 @@ def test_session_messages_returns_turns(mock_mongo):
         {
             "question": "Second",
             "answer": "Second answer",
+            "sources": [{"page": 3, "excerpt": "alpha"}],
             "timestamp": "2025-01-02T00:00:01Z",
         },
     ]
@@ -93,6 +94,9 @@ def test_session_messages_returns_turns(mock_mongo):
     roles = [m["role"] for m in body["messages"]]
     assert roles == ["user", "assistant", "user", "assistant"]
     assert body["messages"][0]["content"] == "Hello"
+    # Turns stored before sources existed have none.
+    assert body["messages"][1]["sources"] == []
+    assert body["messages"][3]["sources"] == [{"page": 3, "excerpt": "alpha"}]
 
     # Chat history is scoped to both the tenant and the document, so two
     # tenants with the same filename cannot read each other's conversations.

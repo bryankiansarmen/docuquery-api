@@ -5,7 +5,6 @@ from app.services.stream import publish_upload_job, get_job_status
 from app.models.schemas import JobStatus
 from app.dependencies import verify_api_key, get_tenant_id
 from app.rate_limit import rate_limit
-from app.services.store import get_store
 from app.services.cache import get_document_metadata as get_redis_metadata
 from app.services.document import get_document_metadata
 
@@ -29,30 +28,14 @@ async def upload_document(file: UploadFile, request: Request, tenant_id: str = D
 
     document_id = hashlib.sha256(file_bytes).hexdigest()
 
-    store = get_store(tenant_id)
     existing = await asyncio.to_thread(get_redis_metadata, document_id, tenant_id)
 
     # Mongo is the source of truth for /documents, so a cached "already
     # processed" hint is only trusted when the metadata is actually there.
     # Otherwise a stale Redis entry would leave a document that can never be
     # selected or asked about.
-    if store.get("document_id") == document_id or existing:
-        confirmed = await get_document_metadata(document_id, tenant_id=tenant_id)
-    else:
-        confirmed = None
-
-    if confirmed and store.get("document_id") == document_id:
-        return JSONResponse(
-            content={
-                "message": "Document already active",
-                "status": JobStatus.completed,
-                "document_id": document_id,
-            },
-            status_code=200
-        )
-
-    if confirmed and existing:
-        store.update(existing)
+    confirmed = existing and await get_document_metadata(document_id, tenant_id=tenant_id)
+    if confirmed:
         return JSONResponse(
             content={
                 "message": "Document already processed",

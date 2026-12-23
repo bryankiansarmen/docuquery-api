@@ -2,7 +2,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.services.llm import build_messages, generate_answer, stream_answer
+from app.services.llm import build_messages, stream_answer
 
 
 def _piece(content):
@@ -81,14 +81,3 @@ async def test_stream_answer_propagates_errors_and_closes_stream(mock_chat_clien
 
     assert pieces == ["Hel"]
     assert stream.closed
-
-
-def test_generate_answer_sends_built_messages():
-    client = MagicMock()
-    client.chat.completions.create.return_value.choices[0].message.content = "An answer"
-    chunks = [{"text": "alpha", "page": 2}]
-
-    assert generate_answer("Question", chunks, [], client) == "An answer"
-    kwargs = client.chat.completions.create.call_args.kwargs
-    assert kwargs["model"] == "deepseek/deepseek-chat"
-    assert kwargs["messages"] == build_messages("Question", chunks, [])

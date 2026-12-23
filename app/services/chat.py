@@ -73,21 +73,27 @@ async def get_session_messages(document_id: str, tenant_id: str, session_id: str
         if turn.get("question"):
             messages.append({"role": "user", "content": turn["question"]})
         if turn.get("answer"):
-            messages.append({"role": "assistant", "content": turn["answer"]})
+            messages.append({"role": "assistant", "content": turn["answer"],
+                             "sources": turn.get("sources") or []})
     return messages
 
 
-async def get_chat_history(document_id: str, tenant_id: str, session_id: str, limit: int = 10):
+async def get_chat_history(document_id: str, tenant_id: str, session_id: str, limit: int = 10) -> list[dict]:
+    """Return the latest turns of a tenant session, oldest first."""
     if chat_history_collection is None:
-        logger.warning("MongoDB unavailable, skipping chat history retrieval")
-        return []
+        logger.warning("MongoDB unavailable, cannot read chat history")
+        raise StorageUnavailable("MongoDB unavailable")
 
-    cursor = chat_history_collection.find(
-        {"tenant_id": tenant_id, "document_id": document_id, "session_id": session_id},
-        sort=[("timestamp", -1)],
-        limit=limit
-    )
-    turns = await cursor.to_list(length=limit)
+    try:
+        cursor = chat_history_collection.find(
+            {"tenant_id": tenant_id, "document_id": document_id, "session_id": session_id},
+            sort=[("timestamp", -1)],
+            limit=limit
+        )
+        turns = await cursor.to_list(length=limit)
+    except Exception as e:
+        logger.error(f"Failed to read chat history: {e}")
+        raise StorageUnavailable("Failed to read chat history") from e
     return list(reversed(turns))
 
 async def save_chat_turn(
@@ -96,6 +102,7 @@ async def save_chat_turn(
     session_id: str,
     question: str,
     answer: str,
+    sources: list[dict] | None = None,
 ):
     if chat_history_collection is None:
         logger.warning("MongoDB unavailable, skipping chat history save")
@@ -107,5 +114,6 @@ async def save_chat_turn(
         "session_id": session_id,
         "question": question,
         "answer": answer,
+        "sources": sources or [],
         "timestamp": datetime.now(timezone.utc)
     })

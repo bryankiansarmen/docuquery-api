@@ -41,11 +41,3 @@ async def stream_answer(
         async for part in stream:
             if part.choices and part.choices[0].delta.content:
                 yield part.choices[0].delta.content
-
-
-def generate_answer(question: str, chunks: list[dict], history: list[dict], client):
-    response = client.chat.completions.create(
-        model=OPENROUTER_CHAT_MODEL,
-        messages=build_messages(question, chunks, history),
-    )
-    return response.choices[0].message.content
