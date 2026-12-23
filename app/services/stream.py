@@ -26,6 +26,8 @@ def publish_upload_job(
 
     job_id = str(uuid.uuid4())
     try:
+        # Written before queueing so it can never overwrite the worker's status.
+        save_job_status(job_id, "pending", "Queued for processing", tenant_id)
         redis_client.xadd(STREAM_KEY, {
             "job_id": job_id,
             "document_id": document_id,
@@ -33,7 +35,6 @@ def publish_upload_job(
             "file_bytes": base64.b64encode(file_bytes).decode("ascii"),
             "tenant_id": tenant_id or "default",
         })
-        save_job_status(job_id, "pending", "Queued for processing", tenant_id)
     except Exception as e:
         logger.error(f"Failed to publish upload job: {e}")
         raise StorageUnavailable("Failed to publish upload job") from e

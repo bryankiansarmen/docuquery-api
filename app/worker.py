@@ -9,7 +9,7 @@ from app.services.stream import (
     save_job_status,
     create_consumer_group,
 )
-from app.services.pdf import extract_text_from_pdf, chunk_text
+from app.services.pdf import extract_text_from_pdf, chunk_text, UnreadablePdf
 from app.services.pinecone_vector import store_document_chunks
 from app.services.document import save_document_metadata_sync
 from app.services.cache import save_document_metadata as save_redis_metadata
@@ -46,8 +46,6 @@ def process_job(message_id: str, data: dict) -> bool:
         try:
             file_bytes = base64.b64decode(data["file_bytes"])
             content, page_count = extract_text_from_pdf(file_bytes)
-            if not content or not content.strip():
-                raise ValueError("PDF contains no extractable text")
             chunks = chunk_text(content)
             if not chunks:
                 raise ValueError("No text chunks could be extracted from PDF")
@@ -74,13 +72,25 @@ def process_job(message_id: str, data: dict) -> bool:
             logger.info(f"Job {job_id} completed")
             _acknowledge(message_id)
             return True
+        except UnreadablePdf as e:
+            # Retrying cannot fix the file, and its message is safe to show.
+            save_job_status(job_id, JobStatus.failed, str(e), tenant_id)
+            _acknowledge(message_id)
+            logger.warning(f"Job {job_id} failed, unreadable PDF: {e}")
+            return False
         except Exception as e:
             last_error = e
             logger.error(f"Job {job_id} attempt {attempt}/{MAX_ATTEMPTS} failed: {e}")
             if attempt < MAX_ATTEMPTS:
                 time.sleep(2 ** attempt)
 
-    save_job_status(job_id, JobStatus.failed, str(last_error), tenant_id)
+    # The exception text can hold hosts or credentials, so it only goes to the log.
+    save_job_status(
+        job_id,
+        JobStatus.failed,
+        "Processing failed. Please try uploading the document again.",
+        tenant_id,
+    )
     _acknowledge(message_id)
     logger.error(f"Job {job_id} permanently failed: {last_error}")
     return False

@@ -74,7 +74,7 @@ async def upload_document(file: UploadFile, request: Request, tenant_id: str = D
     }
 
 
-@router.get("/upload/status/{job_id}", dependencies=[Depends(verify_api_key), Depends(rate_limit(60, 60))])
+@router.get("/upload/status/{job_id}", dependencies=[Depends(verify_api_key), Depends(rate_limit(240, 60))])
 async def get_upload_status(job_id: str, tenant_id: str = Depends(get_tenant_id)):
     status = await asyncio.to_thread(get_job_status, job_id)
     if not status or status.get("tenant_id", "default") != tenant_id:

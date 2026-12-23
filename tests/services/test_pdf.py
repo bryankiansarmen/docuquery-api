@@ -1,5 +1,9 @@
 from unittest.mock import MagicMock
-from app.services.pdf import chunk_text, extract_text_from_pdf, MAX_CHUNK_BYTES
+
+import pymupdf
+import pytest
+
+from app.services.pdf import chunk_text, extract_text_from_pdf, UnreadablePdf, MAX_CHUNK_BYTES
 
 def test_max_chunk_bytes_within_store_limit():
     assert MAX_CHUNK_BYTES <= 40_000
@@ -71,6 +75,7 @@ def test_chunk_text_empty():
 
 def test_extract_text_from_pdf(mocker):
     mock_doc = MagicMock()
+    mock_doc.needs_pass = False
     mock_page_1 = MagicMock()
     mock_page_1.get_text.return_value = "Page 1 Text. "
     mock_page_2 = MagicMock()
@@ -88,4 +93,46 @@ def test_extract_text_from_pdf(mocker):
     assert text == "Page 1 Text. Page 2 Text."
     assert page_count == 2
     mock_pymupdf.open.assert_called_once_with(stream=b"fake-bytes", filetype="pdf")
+    mock_doc.close.assert_called_once()
+
+def _pdf_bytes(text: str = "", **save_options) -> bytes:
+    with pymupdf.open() as document:
+        page = document.new_page()
+        if text:
+            page.insert_text((72, 72), text)
+        return document.tobytes(**save_options)
+
+@pytest.mark.parametrize(
+    "file_bytes, message",
+    [
+        (
+            _pdf_bytes(),
+            "This PDF has no selectable text. It may be a scanned document.",
+        ),
+        (
+            _pdf_bytes(
+                "secret", encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="x", owner_pw="y"
+            ),
+            "This PDF is password-protected. Remove the password and upload it again.",
+        ),
+        (b"not a pdf", "This file could not be read as a PDF."),
+        (b"", "This file could not be read as a PDF."),
+    ],
+    ids=["blank", "encrypted", "not-a-pdf", "empty"],
+)
+def test_unreadable_pdf_has_a_user_safe_reason(file_bytes, message):
+    with pytest.raises(UnreadablePdf) as raised:
+        extract_text_from_pdf(file_bytes)
+
+    assert str(raised.value) == message
+
+def test_document_is_closed_when_reading_a_page_fails(mocker):
+    mock_doc = MagicMock()
+    mock_doc.needs_pass = False
+    mock_doc.__iter__.side_effect = RuntimeError("corrupt page")
+    mocker.patch("app.services.pdf.pymupdf").open.return_value = mock_doc
+
+    with pytest.raises(RuntimeError):
+        extract_text_from_pdf(b"fake-bytes")
+
     mock_doc.close.assert_called_once()

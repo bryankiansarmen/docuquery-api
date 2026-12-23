@@ -3,6 +3,7 @@ from unittest.mock import MagicMock
 
 from app import worker
 from app.models.schemas import JobStatus
+from app.services.pdf import UnreadablePdf
 
 
 def _pending(message_id, consumer):
@@ -108,3 +109,42 @@ def test_process_job_retries_before_failing(mocker):
     assert extract.call_count == 3
     # Two back-off sleeps between the three attempts.
     assert sleep.call_count == 2
+
+
+def _run_failing_job(mocker, error):
+    mocker.patch.object(worker, "MAX_ATTEMPTS", 3)
+    mocker.patch.object(worker, "time")
+    save_status = mocker.patch.object(worker, "save_job_status")
+    acknowledge = mocker.patch.object(worker, "_acknowledge")
+    extract = mocker.patch.object(worker, "extract_text_from_pdf", side_effect=error)
+    data = {
+        "job_id": "j1",
+        "file_name": "broken.pdf",
+        "document_id": "d1",
+        "file_bytes": base64.b64encode(b"not a pdf").decode(),
+    }
+
+    assert worker.process_job("1-0", data) is False
+    acknowledge.assert_called_once_with("1-0")
+    return extract, save_status
+
+
+def test_unreadable_pdf_fails_once_with_its_reason(mocker):
+    extract, save_status = _run_failing_job(
+        mocker, UnreadablePdf("This file could not be read as a PDF.")
+    )
+
+    assert extract.call_count == 1
+    assert save_status.call_args.args[1:3] == (
+        JobStatus.failed, "This file could not be read as a PDF."
+    )
+
+
+def test_unexpected_errors_are_not_shown_to_users(mocker):
+    _, save_status = _run_failing_job(
+        mocker, RuntimeError("mongodb://user:secret@host")
+    )
+
+    assert save_status.call_args.args[2] == (
+        "Processing failed. Please try uploading the document again."
+    )

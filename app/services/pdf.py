@@ -6,17 +6,31 @@ MAX_CHUNK_BYTES = 16000
 DEFAULT_OVERLAP_LINES = 2
 
 
+class UnreadablePdf(ValueError):
+    """A PDF that can never be processed; the message is safe to show users."""
+
+
 def extract_text_from_pdf(file_stream: bytes) -> tuple[str, int]:
-    document = pymupdf.open(stream=file_stream, filetype="pdf")
+    try:
+        document = pymupdf.open(stream=file_stream, filetype="pdf")
+    except Exception as error:
+        raise UnreadablePdf("This file could not be read as a PDF.") from error
 
-    pages = []
-    for page in document:
-        pages.append(page.get_text())
+    try:
+        if document.needs_pass:
+            raise UnreadablePdf(
+                "This PDF is password-protected. Remove the password and upload it again."
+            )
+        text = "".join(page.get_text() for page in document)
+        page_count = len(document)
+    finally:
+        document.close()
 
-    page_count = len(document)
-    document.close()
-
-    return "".join(pages), page_count
+    if not text.strip():
+        raise UnreadablePdf(
+            "This PDF has no selectable text. It may be a scanned document."
+        )
+    return text, page_count
 
 
 def _split_long_line(line: str, max_bytes: int) -> list[str]:
