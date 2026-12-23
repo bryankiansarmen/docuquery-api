@@ -18,8 +18,12 @@ os.environ["OPENROUTER_EMBEDDING_MODEL"] = "baai/bge-m3"
 
 # app loads the developer's .env on import, and load_dotenv never overrides a
 # variable that is already set, so these blanks keep real services out of tests.
-for _name in ("MONGO_URL", "MONGO_USERNAME", "MONGO_PASSWORD", "APP_API_KEYS", "CORS_ORIGINS"):
+for _name in (
+    "MONGO_URL", "MONGO_USERNAME", "MONGO_PASSWORD", "REDIS_HOST", "REDIS_PASSWORD",
+    "APP_API_KEYS", "CORS_ORIGINS",
+):
     os.environ[_name] = ""
+os.environ["REDIS_PORT"] = "6379"  # parsed as a number, so it cannot be blank
 os.environ["WORKER_IN_PROCESS"] = "false"
 os.environ["LOG_DIR"] = tempfile.mkdtemp()
 

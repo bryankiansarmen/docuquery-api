@@ -1,5 +1,8 @@
 import base64
+import threading
 from unittest.mock import MagicMock
+
+import pytest
 
 from app import worker
 from app.models.schemas import JobStatus
@@ -159,3 +162,55 @@ def test_open_failure_cause_is_logged_but_not_shown_to_users(mocker):
 
     assert "broken xref table" in log.warning.call_args.args[0]
     assert save_status.call_args.args[2] == "This file could not be read as a PDF."
+
+
+PDF_JOB = {
+    "job_id": "j1",
+    "file_name": "a.pdf",
+    "document_id": "d1",
+    "file_bytes": base64.b64encode(b"pdf").decode(),
+}
+
+
+@pytest.mark.parametrize("error,succeeds,attempts", [
+    (None, True, 1),
+    (UnreadablePdf("Scanned."), False, 1),
+    (RuntimeError("boom"), False, 2),
+], ids=["completed", "unreadable", "failed"])
+def test_failed_status_writes_never_leave_a_job_unacknowledged(mocker, mock_redis, error, succeeds, attempts):
+    mock_redis.setex.side_effect = ConnectionError("redis down")
+    queue = mocker.patch.object(worker, "redis_client")
+    mocker.patch.object(worker, "MAX_ATTEMPTS", 2)
+    mocker.patch.object(worker, "time")
+    log = mocker.patch.object(worker, "logger")
+    extract = mocker.patch.object(
+        worker, "extract_pages_from_pdf", side_effect=error, return_value=["Some text"]
+    )
+    mocker.patch.object(worker, "store_document_chunks", return_value=True)
+    mocker.patch.object(worker, "save_document_metadata_sync", return_value=True)
+
+    assert worker.process_job("1-0", PDF_JOB) is succeeds
+
+    queue.xack.assert_called_once_with(worker.STREAM_KEY, worker.CONSUMER_GROUP, "1-0")
+    queue.xdel.assert_called_once_with(worker.STREAM_KEY, "1-0")
+    # A finished job is not processed again just because its status was not saved.
+    assert extract.call_count == attempts
+    warnings = [call.args[0] for call in log.warning.call_args_list]
+    assert sum("Could not save status" in warning for warning in warnings) == 2
+
+
+def test_a_job_that_crashes_is_logged(mocker):
+    queue = mocker.patch.object(worker, "redis_client")
+    queue.xpending_range.return_value = []
+    stop = threading.Event()
+
+    def read(**kwargs):
+        stop.set()
+        return [["stream", [("1-0", {"file_name": "no job id"})]]]
+
+    queue.xreadgroup.side_effect = read
+    log = mocker.patch.object(worker, "logger")
+
+    worker.run_worker(stop)
+
+    assert "KeyError" in log.error.call_args.args[0]
