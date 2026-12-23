@@ -84,20 +84,19 @@ def mock_pinecone(mocker):
 
 
 @pytest.fixture(autouse=True, scope="function")
-def mock_openrouter(mocker):
+def mock_chat_client(mocker):
+    """The chat client is async; tests set the stream ``create`` returns."""
     mock_client = MagicMock()
+    mock_client.chat.completions.create = AsyncMock()
+    mocker.patch.object(openrouter_mod, "openrouter_client", mock_client)
+    return mock_client
 
-    # Mock chat completion defaults
-    mock_completion = MagicMock()
-    mock_completion.choices[0].message.content = "Mocked answer"
-    mock_client.chat.completions.create.return_value = mock_completion
 
-    # Mock embedding defaults
+@pytest.fixture(autouse=True, scope="function")
+def mock_embedding_client(mocker):
+    mock_client = MagicMock()
     mock_embed = MagicMock()
     mock_embed.data = [MagicMock(index=0, embedding=[0.1, 0.2, 0.3])]
     mock_client.embeddings.create.return_value = mock_embed
-
-    mocker.patch.object(openrouter_mod, "openrouter_client", mock_client)
     mocker.patch.object(openrouter_mod, "_embedding_client", mock_client)
-
     return mock_client
