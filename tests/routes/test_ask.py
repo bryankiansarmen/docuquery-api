@@ -1,13 +1,8 @@
-import asyncio
 import json
-from unittest.mock import AsyncMock, MagicMock
 
-import httpx
 import pytest
 
 from app.errors import StorageUnavailable
-from app.main import app
-from app.services import answering
 from app.services.answering import DocumentRef
 from app.services.pinecone_vector import VectorSearchError
 
@@ -24,9 +19,7 @@ DONE = {
 }
 
 
-@pytest.fixture(autouse=True)
-def stored_document(mock_mongo):
-    mock_mongo["document"].find_one.return_value = {"document_id": "test_id", "file_name": "test.pdf"}
+pytestmark = pytest.mark.usefixtures("stored_document")
 
 
 @pytest.fixture
@@ -90,11 +83,22 @@ def test_ask_unknown_document(client, pipeline, mock_mongo):
 def test_ask_without_document_id_uses_the_active_document(client, pipeline, mock_redis):
     mock_redis.get.return_value = json.dumps({"file_name": "active.pdf", "document_id": "active_id"})
 
-    response = ask(client, document_id="")
+    response = client.post(
+        "/ask", json=BODY | {"document_id": ""}, headers=HEADERS | {"X-Tenant-Id": "tenant-1"}
+    )
 
     assert response.status_code == 200
-    assert pipeline.call_args.args[1] == DocumentRef("active_id", "active.pdf")
-    mock_redis.get.assert_called_once_with("active_document:default")
+    assert pipeline.call_args.args[1:3] == (DocumentRef("active_id", "active.pdf"), "tenant-1")
+    mock_redis.get.assert_called_once_with("active_document:tenant-1")
+
+
+def test_ask_returns_503_when_the_document_lookup_fails(client, pipeline, mock_mongo):
+    mock_mongo["document"].find_one.side_effect = Exception("mongo down")
+
+    response = ask(client)
+
+    assert (response.status_code, response.json()) == (503, STORAGE_OUTAGE)
+    pipeline.assert_not_called()
 
 
 def test_ask_without_any_active_document(client, pipeline, mock_redis):
@@ -165,58 +169,12 @@ def test_ask_checks_the_api_key_before_looking_up_the_document(client, mock_mong
 SOURCES = [{"page": 3, "excerpt": "Ana is the CEO."}]
 
 
-@pytest.fixture
-def services(mocker, mock_mongo, mock_redis, mock_pinecone, mock_chat_client, mock_embedding_client):
-    """Working in-memory versions of the outermost clients."""
-    services = MagicMock(
-        turns=[], cached={}, semantic_hits=[],
-        embed=mock_embedding_client.embeddings.create, create=mock_chat_client.chat.completions.create,
-    )
-
-    # Mongo returns the newest turns first, as get_chat_history asks it to.
-    chat = mock_mongo["chat"]
-    chat.insert_one.side_effect = services.turns.append
-    chat.find.return_value.to_list = AsyncMock(side_effect=lambda length: services.turns[::-1][:length])
-
-    mock_redis.get.side_effect = services.cached.get
-    mock_redis.setex.side_effect = lambda key, ttl, value: services.cached.update({key: value})
-
-    services.embed.return_value.data = [MagicMock(index=0, embedding=[0.1] * 1024)]
-    mock_pinecone.embed_sparse.return_value = [{"indices": [1], "values": [0.5]}]
-    mock_pinecone.search.side_effect = lambda namespace, *args: (
-        services.semantic_hits if "semantic_cache" in namespace
-        else [{"_id": "chunk-1", "document_id": "test_id"}]
-    )
-    mock_pinecone.fetch.return_value = {
-        "chunk-1": {"text": "Ana is\nthe CEO.", "document_id": "test_id", "page": 3.0},
-    }
-    mock_pinecone.upsert.side_effect = lambda namespace, docs: services.semantic_hits.extend(
-        {**doc, "_score": 1.0} for doc in docs
-    )
-
-    def reply(**kwargs):
-        stream = MagicMock()
-        stream.__aenter__.return_value = stream
-        stream.__aiter__.return_value = [
-            MagicMock(choices=[MagicMock(delta=MagicMock(content=text))]) for text in ("An", "a")
-        ]
-        return stream
-
-    services.create.side_effect = reply
-    return services
-
-
-async def ask_for_real(**fields):
-    # Unlike TestClient, this shares the test's event loop, so the background
-    # cache writes can be awaited.
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.post("/ask", json=BODY | fields, headers=HEADERS)
-    await asyncio.gather(*answering._background_tasks)
-    return response
+def ask_for_real(services, **fields):
+    return services.post("/ask", BODY | fields, HEADERS)
 
 
 async def test_real_pipeline_answers_then_serves_the_exact_cache(services):
-    first = await ask_for_real()
+    first = await ask_for_real(services)
 
     assert first.status_code == 200
     data = first.json()
@@ -227,7 +185,7 @@ async def test_real_pipeline_answers_then_serves_the_exact_cache(services):
     assert services.turns[0]["sources"] == SOURCES
 
     services.turns.clear()  # a new conversation
-    second = (await ask_for_real()).json()
+    second = (await ask_for_real(services)).json()
 
     assert (second["answer"], second["cache_type"], second["sources"]) == ("Ana", "exact", SOURCES)
     assert services.embed.call_count == 1
@@ -236,11 +194,11 @@ async def test_real_pipeline_answers_then_serves_the_exact_cache(services):
 
 
 async def test_real_pipeline_serves_the_semantic_cache(services):
-    await ask_for_real()
+    await ask_for_real(services)
     services.turns.clear()
     services.cached.clear()
 
-    data = (await ask_for_real(message="Reworded query")).json()
+    data = (await ask_for_real(services, message="Reworded query")).json()
 
     assert (data["answer"], data["cache_type"], data["sources"]) == ("Ana", "semantic_question", SOURCES)
     assert data["source_file"] == "test.pdf"
@@ -248,11 +206,11 @@ async def test_real_pipeline_serves_the_semantic_cache(services):
 
 
 async def test_real_pipeline_follow_up_uses_the_latest_turn(services):
-    await ask_for_real(message="First")
-    await ask_for_real(message="Second")
+    await ask_for_real(services, message="First")
+    await ask_for_real(services, message="Second")
     cached = dict(services.cached)
 
-    data = (await ask_for_real(message="Third")).json()
+    data = (await ask_for_real(services, message="Third")).json()
 
     assert (data["answer"], data["cache_type"]) == ("Ana", None)
     assert services.embed.call_args.kwargs["input"] == ["Second\nThird"]
@@ -265,7 +223,7 @@ async def test_real_pipeline_follow_up_uses_the_latest_turn(services):
 async def test_real_pipeline_returns_503_when_history_cannot_be_read(services, mock_mongo):
     mock_mongo["chat"].find.return_value.to_list.side_effect = Exception("mongo down")
 
-    response = await ask_for_real()
+    response = await ask_for_real(services)
 
     assert (response.status_code, response.json()) == (503, STORAGE_OUTAGE)
     services.create.assert_not_awaited()
@@ -274,6 +232,6 @@ async def test_real_pipeline_returns_503_when_history_cannot_be_read(services, m
 async def test_real_pipeline_returns_503_without_a_history_collection(services, mocker):
     mocker.patch("app.services.chat.chat_history_collection", None)
 
-    response = await ask_for_real()
+    response = await ask_for_real(services)
 
     assert (response.status_code, response.json()) == (503, STORAGE_OUTAGE)

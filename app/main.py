@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 from loguru import logger
 from app.db.mongo import document_metadata_collection, chat_history_collection
 from app.db.redis import redis_client
-from app.errors import StorageUnavailable
+from app.errors import STORAGE_UNAVAILABLE_DETAIL, StorageUnavailable
 from app.services.stream import create_consumer_group
 
 load_dotenv()
@@ -94,7 +94,7 @@ if CORS_ORIGINS:
 async def storage_unavailable_handler(request: Request, exc: StorageUnavailable):
     return JSONResponse(
         status_code=503,
-        content={"detail": "Document storage is temporarily unavailable"},
+        content={"detail": STORAGE_UNAVAILABLE_DETAIL},
     )
 
 app.include_router(upload.router)

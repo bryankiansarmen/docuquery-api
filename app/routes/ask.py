@@ -1,6 +1,8 @@
 import asyncio, uuid
+from contextlib import aclosing
 from fastapi import APIRouter, HTTPException, Depends
-from app.errors import StorageUnavailable
+from fastapi.sse import EventSourceResponse, ServerSentEvent
+from app.errors import STORAGE_UNAVAILABLE_DETAIL, StorageUnavailable
 from app.models.schemas import Question
 from app.services.answering import DocumentRef, answer_events
 from app.services.cache import get_active_document
@@ -11,6 +13,8 @@ from app.rate_limit import rate_limit
 from loguru import logger
 
 router = APIRouter()
+
+SEARCH_UNAVAILABLE_DETAIL = "Document search is temporarily unavailable"
 
 
 async def resolve_document(question: Question, tenant_id: str = Depends(get_tenant_id)) -> DocumentRef:
@@ -50,7 +54,7 @@ async def ask_question(
             if event == "done":
                 result = data
     except VectorSearchError:
-        raise HTTPException(status_code=503, detail="Document search is temporarily unavailable")
+        raise HTTPException(status_code=503, detail=SEARCH_UNAVAILABLE_DETAIL)
     except StorageUnavailable:
         raise
     except Exception:
@@ -58,3 +62,40 @@ async def ask_question(
         logger.exception(f"Error processing question: {question.message}")
         raise HTTPException(status_code=500, detail="Internal server error")
     return result
+
+
+async def open_answer_events(
+    question: Question,
+    document: DocumentRef = Depends(resolve_document),
+    tenant_id: str = Depends(get_tenant_id),
+):
+    """Run the pipeline for one stream and close it when the request ends.
+
+    This is a dependency because FastAPI does not close an endpoint generator when
+    the client leaves, but it does always tear down dependencies.
+    """
+    session_id = question.session_id or str(uuid.uuid4())
+    async with aclosing(answer_events(question.message, document, tenant_id, session_id)) as events:
+        yield events
+
+
+@router.post(
+    "/ask/stream",
+    response_class=EventSourceResponse,
+    dependencies=[Depends(verify_api_key), Depends(rate_limit(30, 60))],
+)
+async def ask_question_stream(question: Question, events=Depends(open_answer_events)):
+    """Answer like ``/ask``, as server-sent ``delta`` events then ``done`` or ``error``."""
+    try:
+        async for event, data in events:
+            yield ServerSentEvent(event=event, data=data)
+        return
+    except VectorSearchError:
+        detail = SEARCH_UNAVAILABLE_DETAIL
+    except StorageUnavailable:
+        detail = STORAGE_UNAVAILABLE_DETAIL
+    except Exception:
+        # The response has started, so failures can only be reported as events.
+        logger.exception(f"Error processing question: {question.message}")
+        detail = "The answer could not be completed. Please try again."
+    yield ServerSentEvent(event="error", data={"detail": detail})
