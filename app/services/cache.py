@@ -46,15 +46,6 @@ def save_answer_cache(key: str, value: dict):
     except Exception as e:
         logger.error(f"Redis cache write error: {e}")
 
-def get_document_metadata(document_id: str, tenant_id: str | None = None) -> dict | None:
-    if not redis_client: return None
-    try:
-        value = redis_client.get(f"document:{tenant_id or DEFAULT_TENANT}:{document_id}")
-        return json.loads(value) if value else None
-    except Exception as e:
-        logger.warning(f"Redis document metadata read error: {e}")
-        return None
-
 def save_document_metadata(document_id: str, meta: dict, tenant_id: str | None = None):
     if not redis_client: return
     try:

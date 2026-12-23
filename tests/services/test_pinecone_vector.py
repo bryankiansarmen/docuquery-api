@@ -80,6 +80,59 @@ def test_upload_failure_is_reported(mocker):
     )
 
 
+def index_over_http(monkeypatch, sparse_rows):
+    """The real index client; only the network is fake. Returns it with the upserted documents."""
+    upserted = []
+
+    def reply(request):
+        body = json.loads(request.content)
+        if request.url.path == "/embed":
+            rows = [sparse_rows[item["text"]] for item in body["inputs"]]
+            return httpx.Response(200, json={"model": body["model"], "data": [
+                {"sparse_indices": indices, "sparse_values": values} for indices, values in rows]})
+        if request.url.path.endswith("/fetch"):
+            return httpx.Response(200, json={"documents": {}})
+        assert request.url.path.endswith("/upsert")
+        upserted.extend(body["documents"])
+        return httpx.Response(200, json={"upserted_count": len(body["documents"])})
+
+    monkeypatch.setenv("PINECONE_API_KEY", "fixture")
+    monkeypatch.setenv("PINECONE_INDEX_HOST", "test.svc.use1.pinecone.io")
+    index = DocumentIndex()
+    index.http.close()
+    index.http = httpx.Client(base_url=f"https://{index.host}", transport=httpx.MockTransport(reply))
+    monkeypatch.setattr(pinecone_vector, "get_index", lambda: index)
+    monkeypatch.setattr(pinecone_vector, "embed_texts", lambda texts, model: [[0.125] * 1024 for _ in texts])
+    return index, upserted
+
+
+def test_upload_skips_a_chunk_without_a_sparse_vector(monkeypatch, mocker):
+    _, upserted = index_over_http(monkeypatch, {"leave policy": ([1], [0.5]), "x": ([], []), "end": ([2], [0.5])})
+    log = mocker.patch.object(pinecone_vector, "logger")
+    chunks = [{"index": i, "text": text, "page": 1} for i, text in enumerate(["leave policy", "x", "end"])]
+
+    assert pinecone_vector.store_document_chunks(chunks, "handbook", "d", "org")
+
+    assert [doc["_id"] for doc in upserted] == ["d-v2-0", "d-v2-2"]
+    assert all(doc["sparse_embedding"]["indices"] for doc in upserted)
+    message, *values = log.warning.call_args.args
+    assert "Skipped 1 of 3 chunks" in message.format(*values)
+
+
+def test_upload_fails_when_no_chunk_can_be_stored(monkeypatch):
+    _, upserted = index_over_http(monkeypatch, {"x": ([], [])})
+
+    assert not pinecone_vector.store_document_chunks([{"index": 0, "text": "x", "page": 1}], "handbook", "d", "org")
+    assert upserted == []
+
+
+def test_a_malformed_sparse_vector_is_still_an_error(monkeypatch):
+    index, _ = index_over_http(monkeypatch, {"x": ([1, 1], [0.5, 0.5])})
+
+    with pytest.raises(ValueError):
+        index.embed_sparse(["x"], "passage")
+
+
 def test_filtered_retrieval_returns_only_passage_text(mocker):
     doc = document()
     embed = mocker.patch.object(pinecone_vector, "_embed",
@@ -354,11 +407,43 @@ def test_semantic_cache_lookup_is_scoped_and_reuses_a_given_embedding(mocker):
 
     embed_texts.assert_not_called()
     namespace, field, vector, _, where, fields = index.search.call_args.args
-    assert (namespace, field, vector) == ("pc_sparse_v0_test_semantic_cache_org", "embedding", [0.5] * 1024)
+    assert (namespace, field, vector) == ("pc_sparse_v0_test_v2_semantic_cache_org", "embedding", [0.5] * 1024)
     assert "sources" in fields
     assert {"document_id": {"$eq": "d"}} in where["$and"]
     created_filter = next(clause for clause in where["$and"] if "created_at" in clause)
     assert created_filter["created_at"]["$gte"] > 0
+
+
+def index_holding(mocker, **namespaces):
+    """An index that, like the real one, only returns records from the namespace asked for."""
+    index = mocker.patch.object(pinecone_vector, "get_index").return_value
+    index.search.side_effect = lambda namespace, *args: namespaces.get(namespace, [])
+    return index
+
+
+@pytest.mark.parametrize("old_tenant", ["org", "v2_org", "org_v2"])
+def test_semantic_cache_never_returns_entries_of_the_old_format(mocker, old_tenant):
+    # The old code cached follow-up answers too, so these may hold another conversation.
+    old = semantic_hit()
+    del old["sources"]
+    index = index_holding(mocker, **{f"pc_sparse_v0_test_semantic_cache_{old_tenant}": [old]})
+
+    assert get_semantic_question_cache("Revenue in 2023?", "d", "org", dense=[0.5] * 1024) is None
+    index.search.assert_called_once()
+
+
+def test_semantic_cache_reads_back_what_it_wrote(mocker):
+    stored = {}
+    index = index_holding(mocker)
+    index.embed_sparse.return_value = [{"indices": [1], "values": [0.5]}]
+    index.upsert.side_effect = lambda namespace, docs: stored.update({namespace: docs})
+    index.search.side_effect = lambda namespace, *args: [{**doc, "_score": 1.0} for doc in stored.get(namespace, [])]
+
+    pinecone_vector.save_semantic_question_cache("Who?", "Ana", "f.pdf", "d", "org", dense=[0.5] * 1024)
+
+    assert get_semantic_question_cache("Who?", "d", "org", dense=[0.5] * 1024) == {"answer": "Ana", "sources": []}
+    # The old entries stay where they are.
+    assert "pc_sparse_v0_test_semantic_cache_org" not in {call.args[0] for call in index.delete.call_args_list}
 
 
 def test_semantic_cache_expires_old_answers(mocker):
@@ -386,7 +471,7 @@ def test_semantic_cache_write_uses_the_tenant_namespace(mocker):
     # The vector must be the question's, not the answer's.
     embed.assert_called_once_with(["question"], model="baai/bge-m3")
     namespace, docs = index.upsert.call_args.args
-    assert namespace == "pc_sparse_v0_test_semantic_cache_org"
+    assert namespace == "pc_sparse_v0_test_v2_semantic_cache_org"
     assert docs[0]["text"] == "answer"
     assert docs[0]["question"] == "question"
     assert docs[0]["source"] == "file.pdf"
@@ -411,7 +496,7 @@ def test_semantic_cache_write_stores_sources_and_reuses_a_given_embedding(mocker
 
     embed_texts.assert_not_called()
     namespace, docs = index.upsert.call_args.args
-    assert namespace == "pc_sparse_v0_test_semantic_cache_org"
+    assert namespace == "pc_sparse_v0_test_v2_semantic_cache_org"
     assert docs[0]["embedding"] == [0.1] * 1024
     assert json.loads(docs[0]["sources"]) == sources
 

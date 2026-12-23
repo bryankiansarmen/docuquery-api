@@ -62,8 +62,6 @@ def process_job(message_id: str, data: dict) -> bool:
             file_bytes = base64.b64decode(data["file_bytes"])
             pages = extract_pages_from_pdf(file_bytes)
             chunks = chunk_pages(pages)
-            if not chunks:
-                raise ValueError("No text chunks could be extracted from PDF")
 
             if not store_document_chunks(chunks, file_name, document_id, tenant_id):
                 raise RuntimeError("Failed to store document chunks")
@@ -78,7 +76,7 @@ def process_job(message_id: str, data: dict) -> bool:
             if not save_document_metadata_sync(metadata):
                 raise RuntimeError("Failed to save document metadata")
 
-            # Persist to Redis too so de-dup + active-document recovery survive restarts.
+            # Also makes this the active document, for questions without a document id.
             save_redis_metadata(document_id, metadata.model_dump(), tenant_id)
 
             _save_status(

@@ -19,6 +19,9 @@ NAMESPACE_PREFIX = os.getenv("PINECONE_NAMESPACE_PREFIX", "")
 if not NAMESPACE_PREFIX.startswith("pc_sparse_v0_"):
     raise ValueError("PINECONE_NAMESPACE_PREFIX must start with 'pc_sparse_v0_'")
 
+# Entries in the older "semantic_cache" namespaces can hold answers from another
+# conversation. The version comes first, so no tenant id can lead back to them.
+SEMANTIC_CACHE_COLLECTION = "v2_semantic_cache"
 SEMANTIC_CACHE_TTL_SECONDS = int(os.getenv("SEMANTIC_CACHE_TTL_SECONDS", str(30 * 86400)))
 SEMANTIC_CACHE_MIN_SCORE = float(os.getenv("SEMANTIC_CACHE_MIN_SCORE", "0.95"))
 
@@ -112,6 +115,7 @@ def store_document_chunks(chunks, file_name, document_id=None, tenant_id=None):
         index = get_index()
         namespace = tenant_namespace("documents", tenant_id)
         source_id = document_id or file_name
+        skipped = 0
         for start in range(0, len(chunks), 32):
             part = chunks[start:start + 32]
             # "v2" keeps new ids apart from older, larger chunks, which the
@@ -131,10 +135,15 @@ def store_document_chunks(chunks, file_name, document_id=None, tenant_id=None):
             docs = (make_document(rid, c["text"], {"document_id": source_id, "source": file_name,
                                                    "chunk_index": c["index"], "page": c["page"]},
                                   dense, sparse)
-                    for (rid, c), (dense, sparse) in zip(pending, vectors, strict=True))
+                    for (rid, c), (dense, sparse) in zip(pending, vectors, strict=True)
+                    if sparse is not None)
+            skipped += sum(sparse is None for _, sparse in vectors)
             for batch in batches(docs):
                 index.upsert(namespace, batch)
-        return True
+        if skipped:
+            # The index declares both vector fields, so a record needs both.
+            logger.warning("Skipped {} of {} chunks without a sparse vector", skipped, len(chunks))
+        return skipped < len(chunks)
     except Exception as error:
         logger.error("Pinecone chunk write failed ({})", type(error).__name__)
         return False
@@ -170,7 +179,7 @@ def get_semantic_question_cache(question, document_id, tenant_id=None, dense=Non
             dense = _embed_dense([question])[0]
         cutoff = int(time.time()) - SEMANTIC_CACHE_TTL_SECONDS
         hits = get_index().search(
-            tenant_namespace("semantic_cache", tenant_id),
+            tenant_namespace(SEMANTIC_CACHE_COLLECTION, tenant_id),
             "embedding",
             dense,
             1,
@@ -220,7 +229,7 @@ def save_semantic_question_cache(question, answer, file_name, document_id, tenan
             sparse,
         )
         index = get_index()
-        namespace = tenant_namespace("semantic_cache", tenant_id)
+        namespace = tenant_namespace(SEMANTIC_CACHE_COLLECTION, tenant_id)
         cutoff = int(time.time()) - SEMANTIC_CACHE_TTL_SECONDS
         # Pinecone has no native TTL, so drop this document's expired entries
         # as new ones are written. Best effort: a failed purge must not block

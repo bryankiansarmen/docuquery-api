@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from app.errors import StorageUnavailable
 from app.services.cache import (
     create_answer_key, get_answer_cache, save_answer_cache,
-    get_document_metadata, save_document_metadata, get_active_document
+    save_document_metadata, get_active_document
 )
 
 def test_create_answer_key():
@@ -83,22 +83,9 @@ def test_save_answer_cache(mock_redis):
     mock_redis.setex.assert_called_once_with("test_key", 3600, json.dumps(value))
 
 
-def test_document_metadata_operations(mock_redis):
-    mock_redis.get.return_value = json.dumps({"document_id": "123", "page_count": 5})
-
-    result = get_document_metadata("123")
-    save_document_metadata("123", {"document_id": "123", "page_count": 5})
-
-    assert result["page_count"] == 5
-    assert mock_redis.set.call_count == 2
-
-def test_document_metadata_operations_tenant_scoped(mock_redis):
-    mock_redis.get.return_value = None
-
-    get_document_metadata("123", tenant_id="org-1")
+def test_document_metadata_is_saved_per_tenant(mock_redis):
     save_document_metadata("123", {"document_id": "123"}, tenant_id="org-1")
 
-    mock_redis.get.assert_called_once_with("document:org-1:123")
     set_keys = [call.args[0] for call in mock_redis.set.call_args_list]
     assert set_keys == ["document:org-1:123", "active_document:org-1"]
 

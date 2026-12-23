@@ -85,6 +85,15 @@ def test_chunk_pages_numbers_pages_and_skips_blank_ones():
     assert chunks == [{"index": 0, "text": "first", "page": 1},
                       {"index": 1, "text": "third", "page": 3}]
 
+def test_chunk_pages_drops_chunks_without_letters_or_digits():
+    chunks = chunk_pages(["first", "\u2022 \u2014\n***", "7", "\u65e5\u672c\u8a9e", "\u0645\u0631\u062d\u0628\u0627"])
+
+    assert [(c["index"], c["page"]) for c in chunks] == [(0, 1), (1, 3), (2, 4), (3, 5)]
+
+def test_chunk_pages_without_any_usable_text_is_unreadable():
+    with pytest.raises(UnreadablePdf, match="no selectable text"):
+        chunk_pages(["\u2022", "\n- - -\n"])
+
 def test_chunk_pages_keeps_indexes_unique_when_a_page_splits():
     chunks = chunk_pages(["word " * 1000, "end"])
     assert [c["index"] for c in chunks] == list(range(len(chunks)))
@@ -93,7 +102,7 @@ def test_chunk_pages_keeps_indexes_unique_when_a_page_splits():
 
 @pytest.mark.parametrize(
     "page",
-    ["\u20ac" * 3000, "\u00e9t\u00e9 \U0001f600 " * 600, ("\u65e5" * 300 + "\n") * 8],
+    ["\u65e5" * 3000, "\u00e9t\u00e9 \U0001f600 " * 600, ("\u65e5" * 300 + "\n") * 8],
     ids=["unbroken-token", "long-line", "many-lines"],
 )
 def test_chunk_pages_limits_multi_byte_text_by_bytes(page):

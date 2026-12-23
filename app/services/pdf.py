@@ -4,6 +4,7 @@ import pymupdf
 # also well under Pinecone's 40 KB metadata limit per record.
 MAX_CHUNK_BYTES = 2000
 DEFAULT_OVERLAP_LINES = 2
+NO_TEXT_MESSAGE = "This PDF has no selectable text. It may be a scanned document."
 
 
 class UnreadablePdf(ValueError):
@@ -31,9 +32,7 @@ def extract_pages_from_pdf(file_stream: bytes) -> list[str]:
         # A damaged file can be "repaired" into empty pages; it is not a scan.
         if is_repaired:
             raise UnreadablePdf("This file could not be read as a PDF.")
-        raise UnreadablePdf(
-            "This PDF has no selectable text. It may be a scanned document."
-        )
+        raise UnreadablePdf(NO_TEXT_MESSAGE)
     return pages
 
 
@@ -138,12 +137,14 @@ def chunk_pages(pages: list[str]) -> list[dict]:
     """Chunk each page on its own, so every chunk belongs to one page.
 
     Returns ``{"index": int, "text": str, "page": int}`` payloads. ``page``
-    starts at 1 and ``index`` is unique across the document.
+    starts at 1 and ``index`` is unique across the document. Chunks without a
+    letter or digit hold nothing to search for and are dropped.
     """
     chunks = []
     for page_number, page in enumerate(pages, start=1):
-        if not page.strip():
-            continue
         for chunk in chunk_text(page):
-            chunks.append({"index": len(chunks), "text": chunk["text"], "page": page_number})
+            if any(char.isalnum() for char in chunk["text"]):
+                chunks.append({"index": len(chunks), "text": chunk["text"], "page": page_number})
+    if not chunks:
+        raise UnreadablePdf(NO_TEXT_MESSAGE)
     return chunks
