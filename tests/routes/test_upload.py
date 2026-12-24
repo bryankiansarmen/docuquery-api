@@ -47,7 +47,7 @@ def test_upload_returns_503_when_mongo_cannot_be_read(client, mock_mongo, mock_r
 @pytest.mark.parametrize("extra_bytes,status", [(0, 202), (1, 413)])
 def test_upload_size_limit_applies_to_the_file_itself(client, mocker, extra_bytes, status):
     publish = mocker.patch("app.routes.upload.publish_upload_job", return_value="job-1")
-    file_bytes = b"x" * (25 * 1024 * 1024 + extra_bytes)
+    file_bytes = b"x" * (4 * 1024 * 1024 + extra_bytes)
 
     response = client.post("/upload", files={"file": ("a.pdf", file_bytes)},
                            headers={"X-API-Key": "test-api-key"})

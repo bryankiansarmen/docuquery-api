@@ -9,7 +9,8 @@ from app.services.document import get_document_metadata
 
 router = APIRouter()
 
-MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(25 * 1024 * 1024)))
+# The web app sends uploads through Vercel, which refuses requests over 4.5 MB.
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(4 * 1024 * 1024)))
 # The request also carries the multipart boundaries and headers around the file.
 MULTIPART_OVERHEAD_BYTES = 64 * 1024
 
