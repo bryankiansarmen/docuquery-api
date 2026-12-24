@@ -9,10 +9,13 @@ from app.services.cache import get_active_document
 from app.services.document import get_document_metadata
 from app.services.pinecone_vector import VectorSearchError
 from app.dependencies import verify_api_key, get_tenant_id
-from app.rate_limit import rate_limit
+from app.rate_limit import VISITOR_QUESTIONS, rate_limit
 from loguru import logger
 
 router = APIRouter()
+
+# Both routes count together, or using both would double the allowance.
+limit_questions = rate_limit(30, visitor=VISITOR_QUESTIONS, scope="questions")
 
 SEARCH_UNAVAILABLE_DETAIL = "Document search is temporarily unavailable"
 
@@ -59,7 +62,7 @@ def log_failure(error: Exception, session_id: str) -> None:
     )
 
 
-@router.post("/ask", dependencies=[Depends(verify_api_key), Depends(rate_limit(30, 60))])
+@router.post("/ask", dependencies=[Depends(verify_api_key), Depends(limit_questions)])
 async def ask_question(
     question: Question,
     document: DocumentRef = Depends(resolve_document),
@@ -100,7 +103,7 @@ async def open_answer_events(
 @router.post(
     "/ask/stream",
     response_class=EventSourceResponse,
-    dependencies=[Depends(verify_api_key), Depends(rate_limit(30, 60))],
+    dependencies=[Depends(verify_api_key), Depends(limit_questions)],
 )
 async def ask_question_stream(
     question: Question,

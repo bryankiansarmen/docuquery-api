@@ -135,7 +135,7 @@ def test_long_line_with_an_oversized_word_keeps_all_text_within_the_limit():
     assert all(len(c["text"].encode("utf-8")) <= 20 for c in chunks)
 
 def test_extract_pages_from_pdf(mocker):
-    mock_doc = MagicMock()
+    mock_doc = MagicMock(page_count=2)
     mock_doc.needs_pass = False
     mock_page_1 = MagicMock()
     mock_page_1.get_text.return_value = "Page 1 Text. "
@@ -212,7 +212,7 @@ def test_truncated_pdf_is_reported_as_unreadable_not_as_a_scan():
     assert str(raised.value) == "This file could not be read as a PDF."
 
 def test_document_is_closed_when_reading_a_page_fails(mocker):
-    mock_doc = MagicMock()
+    mock_doc = MagicMock(page_count=1)
     mock_doc.needs_pass = False
     mock_doc.__iter__.side_effect = RuntimeError("corrupt page")
     mocker.patch("app.services.pdf.pymupdf").open.return_value = mock_doc
@@ -221,3 +221,27 @@ def test_document_is_closed_when_reading_a_page_fails(mocker):
         extract_pages_from_pdf(b"fake-bytes")
 
     mock_doc.close.assert_called_once()
+
+
+def pdf_bytes(pages: int, text: str = "hello world") -> bytes:
+    document = pymupdf.open()
+    for _ in range(pages):
+        document.new_page().insert_text((72, 72), text)
+    return document.tobytes()
+
+
+def test_a_pdf_with_too_many_pages_is_refused(mocker):
+    mocker.patch("app.services.pdf.MAX_PDF_PAGES", 3)
+
+    assert len(extract_pages_from_pdf(pdf_bytes(3))) == 3
+    with pytest.raises(UnreadablePdf, match=r"^This PDF has 4 pages\. The limit is 3\.$"):
+        extract_pages_from_pdf(pdf_bytes(4))
+
+
+def test_a_pdf_with_too_much_text_is_refused(mocker):
+    size = len(extract_pages_from_pdf(pdf_bytes(1))[0])
+    mocker.patch("app.services.pdf.MAX_PDF_CHARS", 2 * size)
+
+    assert len(extract_pages_from_pdf(pdf_bytes(2))) == 2
+    with pytest.raises(UnreadablePdf, match="^This PDF has too much text to process"):
+        extract_pages_from_pdf(pdf_bytes(3))

@@ -7,7 +7,7 @@ from app.rate_limit import rate_limit
 router = APIRouter()
 
 
-@router.get("/sessions", dependencies=[Depends(verify_api_key), Depends(rate_limit(60, 60))])
+@router.get("/sessions", dependencies=[Depends(verify_api_key), Depends(rate_limit(600, visitor=[(60, 60)]))])
 async def sessions_list(
     document_id: str,
     tenant_id: str = Depends(get_tenant_id),
@@ -20,7 +20,7 @@ async def sessions_list(
     return {"document_id": document_id, "sessions": sessions}
 
 
-@router.get("/sessions/{session_id}", dependencies=[Depends(verify_api_key), Depends(rate_limit(60, 60))])
+@router.get("/sessions/{session_id}", dependencies=[Depends(verify_api_key), Depends(rate_limit(600, visitor=[(60, 60)]))])
 async def session_detail(
     session_id: str,
     document_id: str,
