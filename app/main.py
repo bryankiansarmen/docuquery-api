@@ -71,6 +71,7 @@ logger.add(
     rotation="1 day",
     retention="7 days",
     level="INFO",
+    diagnose=False,  # tracebacks must not print variables, which hold user text
 )
 
 # The web app proxies API calls server-side, so browsers never need CORS. Only

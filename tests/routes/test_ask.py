@@ -1,10 +1,13 @@
 import json
+from unittest.mock import MagicMock
 
 import pytest
+from loguru import logger
 
 from app.errors import StorageUnavailable
 from app.services.answering import DocumentRef
 from app.services.pinecone_vector import VectorSearchError
+from model_chunks import model_reply
 
 HEADERS = {"X-API-Key": "test-api-key"}
 BODY = {"message": "Query", "document_id": "test_id"}
@@ -152,6 +155,40 @@ def test_ask_hides_unexpected_errors(client, pipeline):
     assert (response.status_code, response.json()) == (500, {"detail": "Internal server error"})
 
 
+@pytest.mark.parametrize("path", ["/ask", "/ask/stream"])
+@pytest.mark.parametrize("session_id", ["session-1", None])
+def test_failures_are_logged_with_the_session_but_not_the_question(client, pipeline, path, session_id):
+    question = "Is Ana being fired?"
+    lines = []
+    # Even a sink that prints variables, and an error that quotes the question, must not leak it.
+    sink = logger.add(lines.append, diagnose=True, backtrace=True)
+    pipeline_fails(pipeline, RuntimeError(f"Rejected input: {question}"))
+    try:
+        client.post(path, json=BODY | {"message": question, "session_id": session_id}, headers=HEADERS)
+    finally:
+        logger.remove(sink)
+
+    log = "".join(lines)
+    assert "Ana" not in log
+    assert pipeline.call_args.args[3] in log
+    assert "RuntimeError" in log and "in events" in log  # the type and the stack trace
+
+
+def test_no_log_sink_prints_variables():
+    handlers = logger._core.handlers.values()
+
+    assert len(handlers) >= 2  # stderr and the log file
+    assert not any(handler._exception_formatter._diagnose for handler in handlers)
+
+
+@pytest.mark.parametrize("path", ["/ask", "/ask/stream"])
+@pytest.mark.parametrize("length,status", [(100, 200), (101, 422)])
+def test_session_id_length_is_limited(client, pipeline, path, length, status):
+    body = BODY | {"session_id": "s" * length}
+
+    assert client.post(path, json=body, headers=HEADERS).status_code == status
+
+
 def test_ask_rejects_oversized_question(client):
     assert ask(client, message="x" * 4001).status_code == 422
 
@@ -235,3 +272,33 @@ async def test_real_pipeline_returns_503_without_a_history_collection(services, 
     response = await ask_for_real(services)
 
     assert (response.status_code, response.json()) == (503, STORAGE_OUTAGE)
+
+
+async def test_real_pipeline_cut_off_answer_is_saved_with_a_note_but_not_cached(services):
+    services.create.side_effect = None
+    services.create.return_value = stream_of(model_reply("An", "a", finish_reason="length"))
+
+    response = await ask_for_real(services)
+
+    answer = "Ana\n\n_This answer was cut short because it reached the length limit._"
+    assert (response.status_code, response.json()["answer"]) == (200, answer)
+    assert services.turns[0]["answer"] == answer
+    assert (services.cached, services.semantic_hits) == ({}, [])
+
+
+@pytest.mark.parametrize("finish_reason", [None, "error", "content_filter"])
+async def test_real_pipeline_unfinished_answer_is_a_500(services, finish_reason):
+    services.create.side_effect = None
+    services.create.return_value = stream_of(model_reply("An", finish_reason=finish_reason))
+
+    response = await ask_for_real(services)
+
+    assert (response.status_code, response.json()) == (500, {"detail": "Internal server error"})
+    assert (services.turns, services.cached, services.semantic_hits) == ([], {}, [])
+
+
+def stream_of(chunks):
+    stream = MagicMock()
+    stream.__aenter__.return_value = stream
+    stream.__aiter__.return_value = chunks
+    return stream

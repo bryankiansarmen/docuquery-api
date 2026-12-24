@@ -1,4 +1,4 @@
-import asyncio, uuid
+import asyncio, traceback, uuid
 from contextlib import aclosing
 from fastapi import APIRouter, HTTPException, Depends
 from fastapi.sse import EventSourceResponse, ServerSentEvent
@@ -41,13 +41,31 @@ async def resolve_document(question: Question, tenant_id: str = Depends(get_tena
     return DocumentRef(document_id=document_id, file_name=file_name)
 
 
+async def resolve_session_id(question: Question) -> str:
+    return question.session_id or str(uuid.uuid4())
+
+
+def log_failure(error: Exception, session_id: str) -> None:
+    """Log where a question failed, without its text.
+
+    The message of the error is left out, because providers can quote the prompt.
+    """
+    logger.error(
+        "Error answering a question in session {!r}: {} (status {})\n{}",
+        session_id,
+        type(error).__name__,
+        getattr(error, "status_code", None),
+        "".join(traceback.format_tb(error.__traceback__)),
+    )
+
+
 @router.post("/ask", dependencies=[Depends(verify_api_key), Depends(rate_limit(30, 60))])
 async def ask_question(
     question: Question,
     document: DocumentRef = Depends(resolve_document),
     tenant_id: str = Depends(get_tenant_id),
+    session_id: str = Depends(resolve_session_id),
 ):
-    session_id = question.session_id or str(uuid.uuid4())
     result = None
     try:
         async for event, data in answer_events(question.message, document, tenant_id, session_id):
@@ -57,9 +75,9 @@ async def ask_question(
         raise HTTPException(status_code=503, detail=SEARCH_UNAVAILABLE_DETAIL)
     except StorageUnavailable:
         raise
-    except Exception:
-        # Log the full traceback but never leak internals to the client.
-        logger.exception(f"Error processing question: {question.message}")
+    except Exception as error:
+        # Log the failure but never leak internals to the client.
+        log_failure(error, session_id)
         raise HTTPException(status_code=500, detail="Internal server error")
     return result
 
@@ -68,13 +86,13 @@ async def open_answer_events(
     question: Question,
     document: DocumentRef = Depends(resolve_document),
     tenant_id: str = Depends(get_tenant_id),
+    session_id: str = Depends(resolve_session_id),
 ):
     """Run the pipeline for one stream and close it when the request ends.
 
     This is a dependency because FastAPI does not close an endpoint generator when
     the client leaves, but it does always tear down dependencies.
     """
-    session_id = question.session_id or str(uuid.uuid4())
     async with aclosing(answer_events(question.message, document, tenant_id, session_id)) as events:
         yield events
 
@@ -84,7 +102,12 @@ async def open_answer_events(
     response_class=EventSourceResponse,
     dependencies=[Depends(verify_api_key), Depends(rate_limit(30, 60))],
 )
-async def ask_question_stream(question: Question, events=Depends(open_answer_events)):
+async def ask_question_stream(
+    question: Question,
+    events=Depends(open_answer_events),
+    # Resolved once per request, so this is the id the pipeline uses.
+    session_id: str = Depends(resolve_session_id),
+):
     """Answer like ``/ask``, as server-sent ``delta`` events then ``done`` or ``error``."""
     try:
         async for event, data in events:
@@ -94,8 +117,8 @@ async def ask_question_stream(question: Question, events=Depends(open_answer_eve
         detail = SEARCH_UNAVAILABLE_DETAIL
     except StorageUnavailable:
         detail = STORAGE_UNAVAILABLE_DETAIL
-    except Exception:
+    except Exception as error:
         # The response has started, so failures can only be reported as events.
-        logger.exception(f"Error processing question: {question.message}")
+        log_failure(error, session_id)
         detail = "The answer could not be completed. Please try again."
     yield ServerSentEvent(event="error", data={"detail": detail})

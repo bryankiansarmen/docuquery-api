@@ -6,7 +6,7 @@ from typing import Optional
 class Question(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     document_id: str
-    session_id: Optional[str] = None
+    session_id: Optional[str] = Field(default=None, max_length=100)
 
 class DocumentMetadata(BaseModel):
     document_id: str

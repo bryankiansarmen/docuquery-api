@@ -35,6 +35,7 @@ sys.modules['motor.motor_asyncio'] = MagicMock()
 from app.main import app
 from app.clients import openrouter as openrouter_mod
 from app.services import answering
+from model_chunks import model_reply
 
 @pytest.fixture
 def client():
@@ -155,9 +156,7 @@ def services(mocker, mock_mongo, mock_redis, mock_pinecone, mock_chat_client, mo
     def reply(**kwargs):
         stream = MagicMock()
         stream.__aenter__.return_value = stream
-        stream.__aiter__.return_value = [
-            MagicMock(choices=[MagicMock(delta=MagicMock(content=text))]) for text in ("An", "a")
-        ]
+        stream.__aiter__.return_value = model_reply("An", "a")
         return stream
 
     services.create.side_effect = reply

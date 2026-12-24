@@ -8,6 +8,7 @@ from app.errors import StorageUnavailable
 from app.main import app
 from app.services.answering import DocumentRef
 from app.services.pinecone_vector import VectorSearchError
+from model_chunks import model_chunk, model_reply
 
 KEY = {"X-API-Key": "test-api-key"}
 BODY = {"message": "Query", "document_id": "test_id"}
@@ -88,15 +89,6 @@ def test_stream_reports_failures_as_events(client, pipeline, error, detail):
     assert response.status_code == 200
     assert read_events(response.text) == [("delta", {"text": "Hi"}), ("error", {"detail": detail})]
     assert "secret" not in response.text
-
-
-def test_stream_logs_unexpected_errors_with_their_traceback(client, pipeline, mocker):
-    logger = mocker.patch("app.routes.ask.logger")
-    pipeline_fails(pipeline, RuntimeError("secret"))
-
-    ask(client)
-
-    logger.exception.assert_called_once()
 
 
 def test_stream_unknown_document_is_a_plain_400(client, pipeline, mock_mongo):
@@ -213,13 +205,16 @@ async def test_stream_closes_the_pipeline_when_the_client_leaves(pipeline, model
 # The tests below run the real pipeline and fake only the outermost clients.
 
 
-def model_stream(services, *texts, then=None):
-    """Make the model send ``texts`` and afterwards raise or wait on ``then``."""
+def model_stream(services, *texts, then=None, finish_reason="stop"):
+    """Make the model send ``texts``, then finish or raise or wait on ``then``."""
     async def chunks():
+        if then is None:
+            for chunk in model_reply(*texts, finish_reason=finish_reason):
+                yield chunk
+            return
         for text in texts:
-            yield MagicMock(choices=[MagicMock(delta=MagicMock(content=text))])
-        if then is not None:
-            await then()
+            yield model_chunk(text)
+        await then()
 
     stream = MagicMock()
     stream.__aenter__.return_value = stream
@@ -265,6 +260,39 @@ async def test_real_pipeline_blank_answer_ends_in_an_error(services):
     events = await ask_for_real(services)
 
     assert [event for event, _ in events] == ["delta", "delta", "error"]
+    assert (services.turns, services.cached, services.semantic_hits) == ([], {}, [])
+
+
+async def test_real_pipeline_cut_off_answer_is_saved_with_a_note_but_not_cached(services):
+    model_stream(services, "An", "a", finish_reason="length")
+
+    events = await ask_for_real(services)
+
+    note = "\n\n_This answer was cut short because it reached the length limit._"
+    assert [data.get("text") for _, data in events] == ["An", "a", note, None]
+    assert events[-1][0] == "done" and events[-1][1]["answer"] == "Ana" + note
+    assert services.turns[0]["answer"] == "Ana" + note
+    assert (services.cached, services.semantic_hits) == ({}, [])
+
+
+@pytest.mark.parametrize("finish_reason", [None, "error", "content_filter"])
+async def test_real_pipeline_unfinished_answer_ends_in_an_error(services, finish_reason):
+    model_stream(services, "An", finish_reason=finish_reason)
+
+    events = await ask_for_real(services)
+
+    assert events == [("delta", {"text": "An"}), ("error", {"detail": GENERIC_FAILURE})]
+    assert (services.turns, services.cached, services.semantic_hits) == ([], {}, [])
+
+
+async def test_real_pipeline_deadline_ends_in_an_error(services, mocker):
+    mocker.patch("app.services.llm.ANSWER_DEADLINE_SECONDS", 0.05)
+    stream = model_stream(services, "An", then=asyncio.Event().wait)
+
+    events = await ask_for_real(services)
+
+    assert events == [("delta", {"text": "An"}), ("error", {"detail": GENERIC_FAILURE})]
+    stream.__aexit__.assert_awaited_once()
     assert (services.turns, services.cached, services.semantic_hits) == ([], {}, [])
 
 

@@ -9,11 +9,13 @@ from app.errors import StorageUnavailable
 from app.services import answering
 from app.services.answering import DocumentRef, answer_events, to_sources
 from app.services.cache import create_answer_key
+from app.services.llm import AnswerCutShort
 from app.services.pinecone_vector import VectorSearchError
 
 DOCUMENT = DocumentRef(document_id="doc-1", file_name="report.pdf")
 CHUNKS = [{"text": "alpha", "page": 3}]
 SOURCES = [{"page": 3, "excerpt": "alpha"}]
+CUT_SHORT_NOTE = "\n\n_This answer was cut short because it reached the length limit._"
 DENSE = [0.1, 0.2]
 
 
@@ -190,7 +192,31 @@ async def test_model_failure_mid_answer_saves_nothing(mocks):
     assert_nothing_kept(mocks)
 
 
-@pytest.mark.parametrize("pieces", [["  "], []])
+async def test_cut_off_answer_is_saved_with_a_note_but_not_cached(mocks):
+    model_yields(mocks, "Hel", "lo", AnswerCutShort())
+
+    events = await collect()
+
+    assert [name for name, _ in events] == ["delta", "delta", "delta", "done"]
+    assert events[2][1] == {"text": CUT_SHORT_NOTE}
+    assert events[-1][1]["answer"] == "Hello" + CUT_SHORT_NOTE
+    assert events[-1][1]["sources"] == SOURCES
+    assert mocks.save_chat_turn.await_args.args[4] == "Hello" + CUT_SHORT_NOTE
+    assert_nothing_cached(mocks)
+
+
+async def test_leaving_at_the_cut_off_note_saves_nothing(mocks):
+    model_yields(mocks, "Hel", AnswerCutShort())
+    events = start()
+    async for _, data in events:
+        if data["text"] == CUT_SHORT_NOTE:
+            break
+    await events.aclose()
+
+    assert_nothing_kept(mocks)
+
+
+@pytest.mark.parametrize("pieces", [["  "], [], [AnswerCutShort()]])
 async def test_blank_model_answer_is_an_error(mocks, pieces):
     model_yields(mocks, *pieces)
 
@@ -267,6 +293,29 @@ async def test_search_failure_propagates(mocks, step):
         await collect()
 
     assert_nothing_kept(mocks)
+
+
+@pytest.mark.parametrize("limit,texts", [
+    (100, ["aaaa", "bbbb", "cc"]),
+    (10, ["aaaa", "bbbb", "cc"]),
+    (9, ["aaaa", "bbbb", "c"]),
+    (6, ["aaaa", "bb"]),  # "cc" would fit in the rest of a smaller cut, but comes later
+    (4, ["aaaa"]),
+    (3, ["aaa"]),
+])
+async def test_context_is_limited_in_rank_order(mocks, mocker, limit, texts):
+    mocker.patch("app.services.answering.MAX_CONTEXT_CHARS", limit)
+    mocks.search.return_value = [
+        {"text": "aaaa", "page": 5}, {"text": "bbbb", "page": 2}, {"text": "cc", "page": 9},
+    ]
+
+    events = await collect()
+
+    sent = mocks.stream_answer.call_args.args[1]
+    assert [chunk["text"] for chunk in sent] == texts
+    # Only passages the model received are sources.
+    assert [source["excerpt"] for source in events[-1][1]["sources"]] == texts
+    assert [source["page"] for source in events[-1][1]["sources"]] == [5, 2, 9][:len(texts)]
 
 
 def test_to_sources_keeps_the_best_chunk_of_each_page():
