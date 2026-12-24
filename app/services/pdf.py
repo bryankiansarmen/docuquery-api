@@ -1,9 +1,14 @@
+import os
+
 import pymupdf
 
 # Small chunks keep retrieval precise and page references meaningful. This is
 # also well under Pinecone's 40 KB metadata limit per record.
 MAX_CHUNK_BYTES = 2000
 DEFAULT_OVERLAP_LINES = 2
+# A small file can hold a great deal of text, and all of it is paid for.
+MAX_PDF_PAGES = int(os.getenv("MAX_PDF_PAGES", "300"))
+MAX_PDF_CHARS = int(os.getenv("MAX_PDF_CHARS", "2000000"))
 NO_TEXT_MESSAGE = "This PDF has no selectable text. It may be a scanned document."
 
 
@@ -23,7 +28,15 @@ def extract_pages_from_pdf(file_stream: bytes) -> list[str]:
             raise UnreadablePdf(
                 "This PDF is password-protected. Remove the password and upload it again."
             )
-        pages = [page.get_text() for page in document]
+        if document.page_count > MAX_PDF_PAGES:
+            raise UnreadablePdf(f"This PDF has {document.page_count} pages. The limit is {MAX_PDF_PAGES}.")
+        pages = []
+        total_chars = 0
+        for page in document:
+            pages.append(page.get_text())
+            total_chars += len(pages[-1])
+            if total_chars > MAX_PDF_CHARS:
+                raise UnreadablePdf("This PDF has too much text to process. Please split it into smaller files.")
         is_repaired = document.is_repaired
     finally:
         document.close()
