@@ -1,5 +1,5 @@
 import base64, os, threading, time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from loguru import logger
 from app.db.redis import redis_client
 from app.services.stream import (
@@ -9,7 +9,7 @@ from app.services.stream import (
     save_job_status,
     create_consumer_group,
 )
-from app.services.pdf import extract_text_from_pdf, chunk_text
+from app.services.pdf import extract_pages_from_pdf, chunk_pages, UnreadablePdf
 from app.services.pinecone_vector import store_document_chunks
 from app.services.document import save_document_metadata_sync
 from app.services.cache import save_document_metadata as save_redis_metadata
@@ -32,6 +32,21 @@ def _acknowledge(message_id: str) -> None:
         logger.warning(f"Could not acknowledge job {message_id}: {error}")
 
 
+def _save_status(job_id: str, status: JobStatus, message: str, tenant_id: str) -> None:
+    """Best effort: a job must still finish and be acknowledged when this write fails."""
+    try:
+        save_job_status(job_id, status, message, tenant_id)
+    except Exception as error:
+        logger.warning(f"Could not save status {status.value} of job {job_id}: {error}")
+
+
+def _log_crash(future: Future) -> None:
+    # Nothing else reads a job's future, so its exception would vanish.
+    error = future.exception()
+    if error:
+        logger.error(f"Job crashed and was not acknowledged: {error!r}")
+
+
 def process_job(message_id: str, data: dict) -> bool:
     job_id = data["job_id"]
     file_name = data["file_name"]
@@ -39,18 +54,14 @@ def process_job(message_id: str, data: dict) -> bool:
     tenant_id = data.get("tenant_id", "default")
 
     logger.info(f"Processing job {job_id} for {file_name}")
-    save_job_status(job_id, JobStatus.processing, tenant_id=tenant_id)
+    _save_status(job_id, JobStatus.processing, "", tenant_id)
 
     last_error: Exception | None = None
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
             file_bytes = base64.b64decode(data["file_bytes"])
-            content, page_count = extract_text_from_pdf(file_bytes)
-            if not content or not content.strip():
-                raise ValueError("PDF contains no extractable text")
-            chunks = chunk_text(content)
-            if not chunks:
-                raise ValueError("No text chunks could be extracted from PDF")
+            pages = extract_pages_from_pdf(file_bytes)
+            chunks = chunk_pages(pages)
 
             if not store_document_chunks(chunks, file_name, document_id, tenant_id):
                 raise RuntimeError("Failed to store document chunks")
@@ -58,29 +69,42 @@ def process_job(message_id: str, data: dict) -> bool:
             metadata = DocumentMetadata(
                 document_id=document_id,
                 file_name=file_name,
-                page_count=page_count,
+                page_count=len(pages),
                 chunk_count=len(chunks),
                 user_id=tenant_id,
             )
             if not save_document_metadata_sync(metadata):
                 raise RuntimeError("Failed to save document metadata")
 
-            # Persist to Redis too so de-dup + active-document recovery survive restarts.
+            # Also makes this the active document, for questions without a document id.
             save_redis_metadata(document_id, metadata.model_dump(), tenant_id)
 
-            save_job_status(
+            _save_status(
                 job_id, JobStatus.completed, f"Processed {len(chunks)} chunks", tenant_id
             )
             logger.info(f"Job {job_id} completed")
             _acknowledge(message_id)
             return True
+        except UnreadablePdf as e:
+            # Retrying cannot fix the file, and its message is safe to show.
+            _save_status(job_id, JobStatus.failed, str(e), tenant_id)
+            _acknowledge(message_id)
+            cause = f" (cause: {e.__cause__})" if e.__cause__ else ""
+            logger.warning(f"Job {job_id} failed, unreadable PDF: {e}{cause}")
+            return False
         except Exception as e:
             last_error = e
             logger.error(f"Job {job_id} attempt {attempt}/{MAX_ATTEMPTS} failed: {e}")
             if attempt < MAX_ATTEMPTS:
                 time.sleep(2 ** attempt)
 
-    save_job_status(job_id, JobStatus.failed, str(last_error), tenant_id)
+    # The exception text can hold hosts or credentials, so it only goes to the log.
+    _save_status(
+        job_id,
+        JobStatus.failed,
+        "Processing failed. Please try uploading the document again.",
+        tenant_id,
+    )
     _acknowledge(message_id)
     logger.error(f"Job {job_id} permanently failed: {last_error}")
     return False
@@ -141,6 +165,12 @@ def run_worker(stop_event: threading.Event = None):
 
     with ThreadPoolExecutor(max_workers=WORKER_CONCURRENCY) as executor:
         futures = []
+
+        def submit(message_id, data):
+            future = executor.submit(process_job, message_id, data)
+            future.add_done_callback(_log_crash)
+            futures.append(future)
+
         last_reclaim = 0.0
         while not (stop_event and stop_event.is_set()):
             try:
@@ -149,7 +179,7 @@ def run_worker(stop_event: threading.Event = None):
                 now = time.monotonic()
                 if now - last_reclaim >= RECLAIM_INTERVAL_SECONDS:
                     for message_id, data in reclaim_pending():
-                        futures.append(executor.submit(process_job, message_id, data))
+                        submit(message_id, data)
                     last_reclaim = now
 
                 free_slots = WORKER_CONCURRENCY - len(futures)
@@ -173,7 +203,7 @@ def run_worker(stop_event: threading.Event = None):
 
                 for _stream, entries in messages:
                     for message_id, data in entries:
-                        futures.append(executor.submit(process_job, message_id, data))
+                        submit(message_id, data)
             except Exception as e:
                 logger.error(f"Worker error: {e}")
                 time.sleep(2)

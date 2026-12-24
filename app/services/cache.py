@@ -2,7 +2,9 @@ import hashlib, json
 from datetime import datetime, date
 from loguru import logger
 from app.db.redis import redis_client
-from app.services.store import DEFAULT_TENANT
+from app.errors import StorageUnavailable
+
+DEFAULT_TENANT = "default"
 
 
 def _json_default(obj):
@@ -16,15 +18,23 @@ def _dumps(value) -> str:
 
 
 def create_answer_key(question: str, document_id: str, tenant_id: str | None = None) -> str:
+    # "v2" keeps entries from the older string format from ever being read.
     return hashlib.sha256(
-        f"{question}{document_id}{tenant_id or DEFAULT_TENANT}".encode()
+        json.dumps(["v2", tenant_id or DEFAULT_TENANT, document_id, question]).encode()
     ).hexdigest()
 
-def get_answer_cache(key: str):
+def is_source_list(value) -> bool:
+    return isinstance(value, list) and all(isinstance(item, dict) for item in value)
+
+def get_answer_cache(key: str) -> dict | None:
     if not redis_client: return None
     try:
         value = redis_client.get(key)
-        return json.loads(value) if value else None
+        cached = json.loads(value) if value else None
+        if (isinstance(cached, dict) and isinstance(cached.get("answer"), str)
+                and is_source_list(cached.get("sources"))):
+            return cached
+        return None
     except Exception as e:
         logger.error(f"Redis cache read error: {e}")
         return None
@@ -35,15 +45,6 @@ def save_answer_cache(key: str, value: dict):
         redis_client.setex(key, 3600, _dumps(value))
     except Exception as e:
         logger.error(f"Redis cache write error: {e}")
-
-def get_document_metadata(document_id: str, tenant_id: str | None = None) -> dict | None:
-    if not redis_client: return None
-    try:
-        value = redis_client.get(f"document:{tenant_id or DEFAULT_TENANT}:{document_id}")
-        return json.loads(value) if value else None
-    except Exception as e:
-        logger.warning(f"Redis document metadata read error: {e}")
-        return None
 
 def save_document_metadata(document_id: str, meta: dict, tenant_id: str | None = None):
     if not redis_client: return
@@ -56,10 +57,12 @@ def save_document_metadata(document_id: str, meta: dict, tenant_id: str | None =
         logger.error(f"Redis document metadata write error: {e}")
 
 def get_active_document(tenant_id: str | None = None) -> dict | None:
-    if not redis_client: return None
+    if not redis_client:
+        logger.warning("Redis unavailable, cannot read the active document")
+        raise StorageUnavailable("Redis unavailable")
     try:
         value = redis_client.get(f"active_document:{tenant_id or DEFAULT_TENANT}")
         return json.loads(value) if value else None
     except Exception as e:
-        logger.warning(f"Redis active document read error: {e}")
-        return None
+        logger.error(f"Redis active document read error: {e}")
+        raise StorageUnavailable("Failed to read the active document") from e

@@ -15,19 +15,19 @@ openrouter_client = None
 _embedding_client = None
 
 
-def _build_client():
+def _client_options() -> dict:
     if not OPENROUTER_API_KEY:
         raise ValueError("OPENROUTER_API_KEY is not set")
-    from openai import OpenAI
-
-    return OpenAI(api_key=OPENROUTER_API_KEY, base_url=OPENROUTER_BASE_URL)
+    return {"api_key": OPENROUTER_API_KEY, "base_url": OPENROUTER_BASE_URL}
 
 
 def get_chat_client():
-    """Return a lazily-initialized OpenRouter client for chat completions."""
+    """Return a lazily-initialized async OpenRouter client for chat completions."""
     global openrouter_client
     if openrouter_client is None:
-        openrouter_client = _build_client()
+        from openai import AsyncOpenAI
+
+        openrouter_client = AsyncOpenAI(**_client_options(), timeout=60, max_retries=2)
         logger.info("Initialized OpenRouter chat client")
     return openrouter_client
 
@@ -36,7 +36,9 @@ def get_embedding_client():
     """Return a lazily-initialized OpenRouter client for embeddings."""
     global _embedding_client
     if _embedding_client is None:
-        _embedding_client = _build_client()
+        from openai import OpenAI
+
+        _embedding_client = OpenAI(**_client_options(), timeout=30)
         logger.info("Initialized OpenRouter embedding client")
     return _embedding_client
 

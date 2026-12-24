@@ -97,6 +97,7 @@ class DocumentIndex:
             time.sleep(2**attempt + random.random())
 
     def embed_sparse(self, texts, input_type):
+        """Return one sparse vector per text, or None for a passage that has no known terms."""
         result = self.request("https://api.pinecone.io/embed", {
             "model": HOSTED_SPARSE_MODEL,
             "parameters": {"input_type": input_type, "truncate": "END", "max_tokens_per_sequence": 2048},
@@ -107,6 +108,9 @@ class DocumentIndex:
         vectors = []
         for row in result["data"]:
             pairs = sorted(zip(row["sparse_indices"], row["sparse_values"], strict=True))
+            if not pairs and input_type == "passage":
+                vectors.append(None)
+                continue
             if not pairs or len(pairs) > 2048 or len({i for i, _ in pairs}) != len(pairs) or any(
                 type(i) is not int or not 0 <= i < 2**32 or not math.isfinite(v) for i, v in pairs
             ):

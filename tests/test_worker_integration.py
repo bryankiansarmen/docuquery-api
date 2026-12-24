@@ -40,10 +40,9 @@ def test_worker_integration_flow(client, mocker, mock_redis_stream):
     mocker.patch("app.services.stream.redis_client", mock_redis_stream)
     mocker.patch("app.worker.redis_client", mock_redis_stream)
     
-    mocker.patch("app.worker.extract_text_from_pdf", return_value=("Mocked text", 2))
-    mocker.patch("app.worker.chunk_text", return_value=["chunk1", "chunk2"])
-    mocker.patch("app.worker.store_document_chunks")
-    mocker.patch("app.worker.save_document_metadata_sync")
+    mocker.patch("app.worker.extract_pages_from_pdf", return_value=["Page one", "Page two"])
+    store = mocker.patch("app.worker.store_document_chunks")
+    save_metadata = mocker.patch("app.worker.save_document_metadata_sync")
     
     mocker.patch("builtins.open", mocker.mock_open(read_data=b"fake pdf"))
     mocker.patch("os.remove")
@@ -76,6 +75,12 @@ def test_worker_integration_flow(client, mocker, mock_redis_stream):
         time.sleep(0.5)
         
     assert final_status == JobStatus.completed
+    assert store.call_args.args[0] == [
+        {"index": 0, "text": "Page one", "page": 1},
+        {"index": 1, "text": "Page two", "page": 2},
+    ]
+    metadata = save_metadata.call_args.args[0]
+    assert (metadata.page_count, metadata.chunk_count) == (2, 2)
     assert response.json()["message"] == "Document accepted for processing"
     # Acknowledged jobs must also be deleted from the stream, otherwise the
     # base64 PDF payload stays in Redis forever.

@@ -3,6 +3,8 @@ import importlib
 import os
 from unittest.mock import patch, MagicMock
 
+import pytest
+
 # The real .env is loaded into os.environ when app.main is imported via conftest,
 # so every test must explicitly control all mongo-related vars.
 MONGO_VARS = [
@@ -13,6 +15,14 @@ MONGO_VARS = [
     "MONGO_USERNAME",
     "MONGO_PASSWORD",
 ]
+
+
+@pytest.fixture(autouse=True)
+def no_real_sync_client():
+    # Patched at the source: reload() re-imports MongoClient into app.db.mongo,
+    # which would undo a patch on the module and open real connections.
+    with patch("pymongo.MongoClient") as sync_mock_cls:
+        yield sync_mock_cls
 
 
 def _mongo_env(**overrides):
@@ -28,23 +38,23 @@ def _mongo_env(**overrides):
     return env
 
 
-def test_mongo_connection_success():
+def test_mongo_connection_success(no_real_sync_client):
     import app.db.mongo as mongo_module
 
     async_mock_cls = sys.modules['motor.motor_asyncio'].AsyncIOMotorClient
-    sync_mock_cls = MagicMock()
+    sync_mock_cls = no_real_sync_client
+    async_mock_cls.reset_mock()
+    sync_mock_cls.reset_mock()
 
-    mock_async_client = MagicMock()
-    mock_sync_client = MagicMock()
-    async_mock_cls.return_value = mock_async_client
-    sync_mock_cls.return_value = mock_sync_client
+    with patch.dict(os.environ, _mongo_env(MONGO_URL="mongodb://localhost")):
+        importlib.reload(mongo_module)
 
-    with patch("app.db.mongo.MongoClient", sync_mock_cls):
-        with patch.dict(os.environ, _mongo_env(MONGO_URL="mongodb://localhost")):
-            importlib.reload(mongo_module)
+        assert getattr(mongo_module, "mongo_client", None) is not None
+        assert getattr(mongo_module, "mongo_client_sync", None) is not None
 
-            assert getattr(mongo_module, "mongo_client", None) is not None
-            assert getattr(mongo_module, "mongo_client_sync", None) is not None
+    # Stored timestamps are UTC; without tz_aware they come back naive.
+    assert async_mock_cls.call_args.kwargs.get("tz_aware") is True
+    assert sync_mock_cls.call_args.kwargs.get("tz_aware") is True
 
 
 def test_mongo_connection_failure():
@@ -96,10 +106,9 @@ def test_build_mongo_url_composes_from_credentials():
         MONGO_PASSWORD="s3cret p@ss",
         MONGO_SRV="true",
     )
-    with patch("app.db.mongo.MongoClient", MagicMock()):
-        with patch.dict(os.environ, env):
-            importlib.reload(mongo_module)
-            url = mongo_module.build_mongo_url()
+    with patch.dict(os.environ, env):
+        importlib.reload(mongo_module)
+        url = mongo_module.build_mongo_url()
 
     assert url.startswith("mongodb+srv://docuquery:s3cret%20p%40ss@cluster0.example.mongodb.net/docuquery")
     assert "appName=DocuQuery" in url
@@ -115,10 +124,9 @@ def test_build_mongo_url_ignores_placeholder_url():
         MONGO_PASSWORD="s3cret",
         MONGO_SRV="true",
     )
-    with patch("app.db.mongo.MongoClient", MagicMock()):
-        with patch.dict(os.environ, env):
-            importlib.reload(mongo_module)
-            url = mongo_module.build_mongo_url()
+    with patch.dict(os.environ, env):
+        importlib.reload(mongo_module)
+        url = mongo_module.build_mongo_url()
 
     assert "docuquery:s3cret@" in url
     assert "Cluster0" not in url and "<db_username>" not in url

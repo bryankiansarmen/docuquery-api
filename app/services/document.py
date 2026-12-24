@@ -1,11 +1,12 @@
 from loguru import logger
 from app.db.mongo import document_metadata_collection, document_metadata_collection_sync
+from app.errors import StorageUnavailable
 from app.models.schemas import DocumentMetadata
 
 async def get_document_metadata(document_id: str, tenant_id: str | None = None) -> dict | None:
     if document_metadata_collection is None:
-        logger.warning("MongoDB unavailable, skipping metadata retrieval")
-        return None
+        logger.warning("MongoDB unavailable, cannot retrieve metadata")
+        raise StorageUnavailable("MongoDB unavailable")
 
     try:
         query = {"document_id": document_id}
@@ -18,18 +19,19 @@ async def get_document_metadata(document_id: str, tenant_id: str | None = None) 
         return metadata
     except Exception as e:
         logger.error(f"Failed to retrieve metadata: {e}")
-        return None
+        raise StorageUnavailable("Failed to retrieve metadata") from e
 
 async def count_documents(tenant_id: str | None = None) -> int:
     if document_metadata_collection is None:
-        return 0
+        logger.warning("MongoDB unavailable, cannot count documents")
+        raise StorageUnavailable("MongoDB unavailable")
 
     query = {"user_id": tenant_id} if tenant_id else {}
     try:
         return await document_metadata_collection.count_documents(query)
     except Exception as e:
         logger.error(f"Failed to count documents: {e}")
-        return 0
+        raise StorageUnavailable("Failed to count documents") from e
 
 
 async def get_all_document_metadata(
@@ -38,8 +40,8 @@ async def get_all_document_metadata(
     offset: int = 0,
 ) -> list[dict]:
     if document_metadata_collection is None:
-        logger.warning("MongoDB unavailable, skipping metadata retrieval")
-        return []
+        logger.warning("MongoDB unavailable, cannot retrieve metadata")
+        raise StorageUnavailable("MongoDB unavailable")
 
     try:
         query = {}
@@ -57,7 +59,7 @@ async def get_all_document_metadata(
         return metadata_list
     except Exception as e:
         logger.error(f"Failed to retrieve metadata: {e}")
-        return []
+        raise StorageUnavailable("Failed to retrieve metadata") from e
 
 def save_document_metadata_sync(metadata: DocumentMetadata) -> bool:
     if document_metadata_collection_sync is None:

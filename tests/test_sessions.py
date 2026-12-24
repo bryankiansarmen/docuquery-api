@@ -1,5 +1,6 @@
 from unittest.mock import AsyncMock
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -75,6 +76,7 @@ def test_session_messages_returns_turns(mock_mongo):
         {
             "question": "Second",
             "answer": "Second answer",
+            "sources": [{"page": 3, "excerpt": "alpha"}],
             "timestamp": "2025-01-02T00:00:01Z",
         },
     ]
@@ -92,6 +94,9 @@ def test_session_messages_returns_turns(mock_mongo):
     roles = [m["role"] for m in body["messages"]]
     assert roles == ["user", "assistant", "user", "assistant"]
     assert body["messages"][0]["content"] == "Hello"
+    # Turns stored before sources existed have none.
+    assert body["messages"][1]["sources"] == []
+    assert body["messages"][3]["sources"] == [{"page": 3, "excerpt": "alpha"}]
 
     # Chat history is scoped to both the tenant and the document, so two
     # tenants with the same filename cannot read each other's conversations.
@@ -110,3 +115,38 @@ def test_session_messages_document_not_found(mock_mongo):
     )
 
     assert resp.status_code == 404
+
+
+OUTAGE = {"detail": "Document storage is temporarily unavailable"}
+SESSION_PATHS = ["/sessions", "/sessions/session-1"]
+
+
+@pytest.mark.parametrize("path", SESSION_PATHS)
+def test_sessions_without_chat_collection_returns_503(mocker, mock_mongo, path):
+    _seed_document_metadata(mock_mongo)
+    mocker.patch("app.services.chat.chat_history_collection", None)
+
+    resp = client.get(path, params={"document_id": "doc-1"}, headers=HEADERS)
+
+    assert (resp.status_code, resp.json()) == (503, OUTAGE)
+
+
+@pytest.mark.parametrize("path", SESSION_PATHS)
+def test_sessions_when_mongo_call_fails_returns_503(mock_mongo, path):
+    _seed_document_metadata(mock_mongo)
+    mock_mongo["chat"].aggregate.side_effect = Exception("mongo down")
+    mock_mongo["chat"].find.side_effect = Exception("mongo down")
+
+    resp = client.get(path, params={"document_id": "doc-1"}, headers=HEADERS)
+
+    assert (resp.status_code, resp.json()) == (503, OUTAGE)
+
+
+def test_absent_session_still_returns_no_messages(mock_mongo):
+    _seed_document_metadata(mock_mongo)
+    mock_mongo["chat"].find.return_value.to_list = AsyncMock(return_value=[])
+
+    resp = client.get("/sessions/nope", params={"document_id": "doc-1"}, headers=HEADERS)
+
+    assert resp.status_code == 200
+    assert resp.json()["messages"] == []

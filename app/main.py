@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 import asyncio
 import os
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from app.routes import upload, ask, documents, sessions
@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 from loguru import logger
 from app.db.mongo import document_metadata_collection, chat_history_collection
 from app.db.redis import redis_client
+from app.errors import STORAGE_UNAVAILABLE_DETAIL, StorageUnavailable
 from app.services.stream import create_consumer_group
 
 load_dotenv()
@@ -70,6 +71,7 @@ logger.add(
     rotation="1 day",
     retention="7 days",
     level="INFO",
+    diagnose=False,  # tracebacks must not print variables, which hold user text
 )
 
 # The web app proxies API calls server-side, so browsers never need CORS. Only
@@ -87,6 +89,13 @@ if CORS_ORIGINS:
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
+    )
+
+@app.exception_handler(StorageUnavailable)
+async def storage_unavailable_handler(request: Request, exc: StorageUnavailable):
+    return JSONResponse(
+        status_code=503,
+        content={"detail": STORAGE_UNAVAILABLE_DETAIL},
     )
 
 app.include_router(upload.router)

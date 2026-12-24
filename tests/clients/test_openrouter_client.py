@@ -37,3 +37,28 @@ def test_embed_texts_uses_embedding_model(mocker):
     _, kwargs = mock_client.embeddings.create.call_args
     assert kwargs["model"] == or_mod.OPENROUTER_EMBEDDING_MODEL
     assert kwargs["input"] == ["a"]
+
+
+def test_chat_client_is_async_with_timeout_and_retries(mocker):
+    async_cls = mocker.patch("openai.AsyncOpenAI")
+    mocker.patch.object(or_mod, "openrouter_client", None)
+
+    assert or_mod.get_chat_client() is async_cls.return_value
+    async_cls.assert_called_once_with(
+        api_key=or_mod.OPENROUTER_API_KEY,
+        base_url=or_mod.OPENROUTER_BASE_URL,
+        timeout=60,
+        max_retries=2,
+    )
+
+
+def test_embedding_client_is_sync_with_timeout(mocker):
+    sync_cls = mocker.patch("openai.OpenAI")
+    mocker.patch.object(or_mod, "_embedding_client", None)
+
+    assert or_mod.get_embedding_client() is sync_cls.return_value
+    sync_cls.assert_called_once_with(
+        api_key=or_mod.OPENROUTER_API_KEY,
+        base_url=or_mod.OPENROUTER_BASE_URL,
+        timeout=30,
+    )

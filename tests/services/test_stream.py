@@ -1,5 +1,9 @@
 import json
 from unittest.mock import MagicMock
+
+import pytest
+
+from app.errors import StorageUnavailable
 from app.services.stream import publish_upload_job, create_consumer_group, get_job_status, save_job_status, STREAM_KEY, CONSUMER_GROUP
 
 def test_publish_upload_job(mock_redis):
@@ -60,3 +64,26 @@ def test_save_and_get_job_status(mock_redis):
     retrieved = get_job_status(job_id)
     assert retrieved["status"] == status
     assert retrieved["message"] == message
+
+def test_status_is_written_before_the_job_is_queued(mock_redis):
+    publish_upload_job("doc", "test.pdf", b"%PDF")
+
+    calls = [name for name, _, _ in mock_redis.method_calls]
+    assert calls.index("setex") < calls.index("xadd")
+
+def test_job_is_not_queued_when_the_status_write_fails(mock_redis):
+    mock_redis.setex.side_effect = Exception("redis down")
+
+    with pytest.raises(StorageUnavailable):
+        publish_upload_job("doc", "test.pdf", b"%PDF")
+
+    mock_redis.xadd.assert_not_called()
+
+def test_publish_raises_when_queueing_fails_and_status_expires(mock_redis):
+    mock_redis.xadd.side_effect = Exception("redis down")
+
+    with pytest.raises(StorageUnavailable):
+        publish_upload_job("doc", "test.pdf", b"%PDF")
+
+    # The client never learns this job id, so the status must expire on its own.
+    assert mock_redis.setex.call_args.args[1] == 86400

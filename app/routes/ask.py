@@ -1,140 +1,124 @@
-import asyncio, uuid
+import asyncio, traceback, uuid
+from contextlib import aclosing
 from fastapi import APIRouter, HTTPException, Depends
-from datetime import datetime, timezone
+from fastapi.sse import EventSourceResponse, ServerSentEvent
+from app.errors import STORAGE_UNAVAILABLE_DETAIL, StorageUnavailable
 from app.models.schemas import Question
-from app.services.store import get_store
-from app.clients.openrouter import get_chat_client
-from app.services.llm import generate_answer
-from app.services.pinecone_vector import (
-    VectorSearchError,
-    search_document_chunks,
-    get_semantic_question_cache,
-    save_semantic_question_cache,
-)
-from app.services.cache import create_answer_key, get_answer_cache, save_answer_cache, get_active_document
-from app.services.chat import get_chat_history, save_chat_turn
+from app.services.answering import DocumentRef, answer_events
+from app.services.cache import get_active_document
 from app.services.document import get_document_metadata
+from app.services.pinecone_vector import VectorSearchError
 from app.dependencies import verify_api_key, get_tenant_id
 from app.rate_limit import rate_limit
 from loguru import logger
 
 router = APIRouter()
 
+SEARCH_UNAVAILABLE_DETAIL = "Document search is temporarily unavailable"
 
-@router.post("/ask", dependencies=[Depends(verify_api_key), Depends(rate_limit(30, 60))])
-async def ask_question(question: Question, tenant_id: str = Depends(get_tenant_id)):
-    store = get_store(tenant_id)
+
+async def resolve_document(question: Question, tenant_id: str = Depends(get_tenant_id)) -> DocumentRef:
+    """Find the document a question is about.
+
+    The parameter must share its name with the endpoint's ``question``: FastAPI
+    then reads both from one request body instead of nesting them.
+    """
     document_id = question.document_id
-    file_name = None
-
-    # Resolve the target document. An explicit document_id that cannot be found
-    # is an error (never silently fall back to a different, "active" document).
-    if document_id and store.get("document_id") == document_id:
-        file_name = store.get("file_name")
-    elif document_id:
-        metadata = await get_document_metadata(document_id, tenant_id=tenant_id)
-        if metadata:
-            file_name = metadata.get("file_name")
-            store.update({
-                "file_name": file_name,
-                "document_id": metadata.get("document_id") or document_id,
-                "page_count": metadata.get("page_count"),
-                "chunk_count": metadata.get("chunk_count"),
-            })
-        else:
+    if document_id:
+        # An explicit document_id that cannot be found is an error (never
+        # silently fall back to a different, "active" document).
+        document = await get_document_metadata(document_id, tenant_id=tenant_id)
+        if not document:
             raise HTTPException(status_code=400, detail="Document not found. Please upload the document first.")
     else:
-        # No document id supplied: recover the most recently processed document.
-        active_document = await asyncio.to_thread(get_active_document, tenant_id)
-        if active_document:
-            store.update(active_document)
-            file_name = store.get("file_name")
-            document_id = store.get("document_id")
-            logger.info(f"Recovered active document from Redis: {file_name}")
+        # No document id supplied: use the most recently processed document.
+        document = await asyncio.to_thread(get_active_document, tenant_id) or {}
+        document_id = document.get("document_id")
 
-    if not file_name:
+    file_name = document.get("file_name")
+    if not document_id or not file_name:
         raise HTTPException(status_code=400, detail="No document uploaded yet. Please upload a PDF first.")
+    return DocumentRef(document_id=document_id, file_name=file_name)
 
-    session_id = question.session_id or str(uuid.uuid4())
 
-    # Check exact cache first.
-    cache_key = create_answer_key(question.message, document_id, tenant_id)
-    cached_answer = await asyncio.to_thread(get_answer_cache, cache_key)
-    if cached_answer:
-        logger.info(f"Exact cache hit: {question.message}")
-        await save_chat_turn(document_id, tenant_id, session_id, question.message, cached_answer)
-        return {
-            "answer": cached_answer,
-            "session_id": session_id,
-            "source_file": file_name,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "cache_type": "exact",
-        }
+async def resolve_session_id(question: Question) -> str:
+    return question.session_id or str(uuid.uuid4())
 
-    # Check semantic cache.
-    semantic_question_cached = await asyncio.to_thread(
-        get_semantic_question_cache, question.message, document_id, tenant_id
+
+def log_failure(error: Exception, session_id: str) -> None:
+    """Log where a question failed, without its text.
+
+    The message of the error is left out, because providers can quote the prompt.
+    """
+    logger.error(
+        "Error answering a question in session {!r}: {} (status {})\n{}",
+        session_id,
+        type(error).__name__,
+        getattr(error, "status_code", None),
+        "".join(traceback.format_tb(error.__traceback__)),
     )
-    if semantic_question_cached:
-        logger.info(f"Semantic question cache hit: {question.message}")
-        await save_chat_turn(
-            document_id, tenant_id, session_id, question.message, semantic_question_cached["answer"]
-        )
-        return {
-            "answer": semantic_question_cached["answer"],
-            "session_id": session_id,
-            "source_file": semantic_question_cached["metadata"]["source"],
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "cache_type": "semantic_question",
-        }
 
-    logger.info(f"Processing question: {question.message}")
 
+@router.post("/ask", dependencies=[Depends(verify_api_key), Depends(rate_limit(30, 60))])
+async def ask_question(
+    question: Question,
+    document: DocumentRef = Depends(resolve_document),
+    tenant_id: str = Depends(get_tenant_id),
+    session_id: str = Depends(resolve_session_id),
+):
+    result = None
     try:
-        history = await get_chat_history(document_id, tenant_id, session_id)
-
-        try:
-            chunks = await asyncio.to_thread(
-                search_document_chunks,
-                question.message,
-                tenant_id=tenant_id,
-                n=5,
-                document_id=document_id,
-            )
-        except VectorSearchError:
-            raise HTTPException(status_code=503, detail="Document search is temporarily unavailable")
-
-        if not chunks:
-            # Do not ask the model with no evidence, and do not cache the result.
-            logger.warning("No chunks retrieved for question")
-            answer = "I couldn't find anything in this document that answers that question."
-            await save_chat_turn(document_id, tenant_id, session_id, question.message, answer)
-            return {
-                "answer": answer,
-                "session_id": session_id,
-                "source_file": file_name,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "cache_type": "no_context",
-            }
-
-        answer = await asyncio.to_thread(generate_answer, question.message, chunks, history, get_chat_client())
-
-        await save_chat_turn(document_id, tenant_id, session_id, question.message, answer)
-        await asyncio.to_thread(save_answer_cache, cache_key, answer)
-        await asyncio.to_thread(
-            save_semantic_question_cache, question.message, answer, file_name, document_id, tenant_id
-        )
-
-        return {
-            "answer": answer,
-            "session_id": session_id,
-            "source_file": file_name,
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }
-
-    except HTTPException:
+        async for event, data in answer_events(question.message, document, tenant_id, session_id):
+            if event == "done":
+                result = data
+    except VectorSearchError:
+        raise HTTPException(status_code=503, detail=SEARCH_UNAVAILABLE_DETAIL)
+    except StorageUnavailable:
         raise
-    except Exception as e:
-        # Log the full traceback but never leak internals to the client.
-        logger.exception(f"Error processing question: {question.message}")
+    except Exception as error:
+        # Log the failure but never leak internals to the client.
+        log_failure(error, session_id)
         raise HTTPException(status_code=500, detail="Internal server error")
+    return result
+
+
+async def open_answer_events(
+    question: Question,
+    document: DocumentRef = Depends(resolve_document),
+    tenant_id: str = Depends(get_tenant_id),
+    session_id: str = Depends(resolve_session_id),
+):
+    """Run the pipeline for one stream and close it when the request ends.
+
+    This is a dependency because FastAPI does not close an endpoint generator when
+    the client leaves, but it does always tear down dependencies.
+    """
+    async with aclosing(answer_events(question.message, document, tenant_id, session_id)) as events:
+        yield events
+
+
+@router.post(
+    "/ask/stream",
+    response_class=EventSourceResponse,
+    dependencies=[Depends(verify_api_key), Depends(rate_limit(30, 60))],
+)
+async def ask_question_stream(
+    question: Question,
+    events=Depends(open_answer_events),
+    # Resolved once per request, so this is the id the pipeline uses.
+    session_id: str = Depends(resolve_session_id),
+):
+    """Answer like ``/ask``, as server-sent ``delta`` events then ``done`` or ``error``."""
+    try:
+        async for event, data in events:
+            yield ServerSentEvent(event=event, data=data)
+        return
+    except VectorSearchError:
+        detail = SEARCH_UNAVAILABLE_DETAIL
+    except StorageUnavailable:
+        detail = STORAGE_UNAVAILABLE_DETAIL
+    except Exception as error:
+        # The response has started, so failures can only be reported as events.
+        log_failure(error, session_id)
+        detail = "The answer could not be completed. Please try again."
+    yield ServerSentEvent(event="error", data={"detail": detail})
