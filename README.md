@@ -25,7 +25,7 @@ Writes and queries use OpenRouter `BAAI/bge-m3` for dense embeddings and Pinecon
 - **Page References**: Answers list the passages they used, with page numbers. Documents processed before page numbers were stored have `page: null`.
 - **Active Document**: With an empty `document_id`, a question is about the document processed last (kept in Redis).
 - **Duplicate Document Detection**: SHA-256 fingerprinting prevents re-processing the same document.
-- **Per-Key Rate Limiting**: Redis-backed fixed-window rate limiting per `X-API-Key` (falls back to client IP) enforced directly in the API.
+- **Rate Limiting**: Redis-backed fixed-window limits for each visitor of the web app and for all of them together, enforced directly in the API.
 
 ## Tech Stack
 - **API Framework**: [FastAPI](https://fastapi.tiangolo.com/) (Asynchronous)
@@ -101,7 +101,16 @@ Writes and queries use OpenRouter `BAAI/bge-m3` for dense embeddings and Pinecon
 
 All endpoints except `/health` require the `X-API-Key` header with the value of your `APP_API_KEY`.
 
-Rate limits are enforced per `X-API-Key` (falling back to client IP) with a fixed window: **10 req/min** for `/upload`, **30 req/min** each for `/ask` and `/ask/stream`, **240 req/min** for `/upload/status/*`, and **60 req/min** for each `/documents` and `/sessions` endpoint. The web app uses one key, so all its visitors share these limits. Set `RATE_LIMIT_ENABLED=false` to disable.
+Rate limits use a fixed window. The shared limit counts everything sent with one `X-API-Key` (or, without a key, from one IP address). The web app uses one key for all its visitors, so it also sends each visitor's address as `X-Visitor-Ip`, and the API then limits each visitor too:
+
+| Endpoints | Each visitor | Shared |
+|-----------|--------------|--------|
+| `/ask` and `/ask/stream` together | 10 per minute, 100 per day | 30 per minute |
+| `/upload` | 5 per minute, 20 per day | 10 per minute |
+| `/upload/status/*` | 240 per minute | 1,200 per minute |
+| Each `/documents` and `/sessions` endpoint | 60 per minute | 600 per minute |
+
+A refused request gets a 429 with a `Retry-After` header, and does not count towards the other limits. Days start at midnight UTC. People behind one internet connection, such as an office, count as one visitor. Addresses are only stored as keyed hashes that expire with the window. Requests without `X-Visitor-Ip` only have the shared limit. Set `RATE_LIMIT_ENABLED=false` to disable all of this.
 
 ### Streaming answers
 
@@ -129,6 +138,8 @@ The stream ends after `done` or `error`. An answer is only saved once it is comp
 | `APP_API_KEYS`        | No       | Optional JSON mapping `{"tenant_id": "api_key", ...}`. When set, the tenant is derived from the `X-API-Key` and the `X-Tenant-Id` header is ignored. Invalid JSON aborts startup |
 | `CORS_ORIGINS`        | No       | Comma-separated browser origins allowed to call the API directly. Empty by default; the web app proxies server-side |
 | `MAX_UPLOAD_BYTES`    | No       | Maximum PDF upload size in bytes (default: `4194304`, 4 MB). The web app has its own limit of 4 MB |
+| `MAX_PDF_PAGES`       | No       | Most pages in one PDF (default: `300`)                                      |
+| `MAX_PDF_CHARS`       | No       | Most characters of text in one PDF (default: `2000000`)                     |
 | `MAX_ANSWER_TOKENS`   | No       | Longest answer in tokens (default: `4000`). Includes reasoning tokens, so raise it for a reasoning model |
 | `MAX_CONTEXT_CHARS`   | No       | Characters of document text sent to the model per question (default: `40000`). Does not cover the chat history |
 | `ANSWER_DEADLINE_SECONDS` | No   | Longest time one answer may take (default: `120`)                           |
@@ -137,7 +148,11 @@ The stream ends after `done` or `error`. An answer is only saved once it is comp
 | `REDIS_HOST`          | No       | Hostname for Redis service (default: `redis` for Docker)                    |
 | `REDIS_PORT`          | No       | Port for Redis service (default: `6379`)                                    |
 | `REDIS_PASSWORD`      | No       | Password for Redis                                                          |
-| `RATE_LIMIT_ENABLED`   | No       | Per-key rate limiting (default: `true`)                                     |
+| `RATE_LIMIT_ENABLED`   | No       | Rate limiting (default: `true`)                                            |
+| `VISITOR_QUESTIONS_PER_MINUTE` | No | Questions each visitor may ask per minute (default: `10`)                |
+| `VISITOR_QUESTIONS_PER_DAY` | No | Questions each visitor may ask per day (default: `100`)                     |
+| `VISITOR_UPLOADS_PER_MINUTE` | No | Uploads each visitor may start per minute (default: `5`)                   |
+| `VISITOR_UPLOADS_PER_DAY` | No   | Uploads each visitor may start per day (default: `20`)                      |
 | `WORKER_MAX_ATTEMPTS` | No       | Worker retries per job before marking it failed (default: `3`)              |
 | `WORKER_CONCURRENCY`  | No       | Worker concurrency (default: `2`; use `1` on a 512 MB free instance)        |
 | `WORKER_IN_PROCESS`   | No       | Run the worker inside the API process (default: `false`). Use this on free-tier hosts with no background worker |
@@ -213,7 +228,7 @@ docuquery-api/
 │   ├── dependencies.py  # Shared FastAPI dependencies (API key auth)
 │   ├── errors.py        # Shared storage error
 │   ├── main.py          # FastAPI entry point with lifespan
-│   ├── rate_limit.py    # Redis-backed per-key rate limiting
+│   ├── rate_limit.py    # Redis-backed rate limiting
 │   └── worker.py        # Background PDF processing worker
 ├── tests/               # Unit & Integration test suite
 │   ├── clients/         # OpenRouter client tests
