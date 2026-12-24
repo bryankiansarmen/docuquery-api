@@ -4,7 +4,7 @@ from fastapi.responses import JSONResponse
 from app.services.stream import publish_upload_job, get_job_status
 from app.models.schemas import JobStatus
 from app.dependencies import verify_api_key, get_tenant_id
-from app.rate_limit import rate_limit
+from app.rate_limit import VISITOR_UPLOADS, rate_limit
 from app.services.document import get_document_metadata
 
 router = APIRouter()
@@ -15,7 +15,7 @@ MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(4 * 1024 * 1024)))
 MULTIPART_OVERHEAD_BYTES = 64 * 1024
 
 
-@router.post("/upload", dependencies=[Depends(verify_api_key), Depends(rate_limit(10, 60))], status_code=202)
+@router.post("/upload", dependencies=[Depends(verify_api_key), Depends(rate_limit(10, visitor=VISITOR_UPLOADS))], status_code=202)
 async def upload_document(file: UploadFile, request: Request, tenant_id: str = Depends(get_tenant_id)):
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are supported")
@@ -55,7 +55,7 @@ async def upload_document(file: UploadFile, request: Request, tenant_id: str = D
     }
 
 
-@router.get("/upload/status/{job_id}", dependencies=[Depends(verify_api_key), Depends(rate_limit(240, 60))])
+@router.get("/upload/status/{job_id}", dependencies=[Depends(verify_api_key), Depends(rate_limit(1200, visitor=[(240, 60)]))])
 async def get_upload_status(job_id: str, tenant_id: str = Depends(get_tenant_id)):
     status = await asyncio.to_thread(get_job_status, job_id)
     if not status or status.get("tenant_id", "default") != tenant_id:

@@ -9,7 +9,7 @@ from app.rate_limit import rate_limit
 
 router = APIRouter()
 
-@router.get("/documents", dependencies=[Depends(verify_api_key), Depends(rate_limit(60, 60))])
+@router.get("/documents", dependencies=[Depends(verify_api_key), Depends(rate_limit(600, visitor=[(60, 60)]))])
 async def list_documents(
     tenant_id: str = Depends(get_tenant_id),
     limit: int = Query(100, ge=1, le=500),
@@ -19,7 +19,7 @@ async def list_documents(
     total = await count_documents(tenant_id=tenant_id)
     return {"documents": documents, "total": total}
 
-@router.get("/documents/{document_id}", dependencies=[Depends(verify_api_key), Depends(rate_limit(60, 60))])
+@router.get("/documents/{document_id}", dependencies=[Depends(verify_api_key), Depends(rate_limit(600, visitor=[(60, 60)]))])
 async def get_document(document_id: str, tenant_id: str = Depends(get_tenant_id)):
     document = await get_document_metadata(document_id, tenant_id=tenant_id)
     if not document:
