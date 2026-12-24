@@ -13,14 +13,17 @@ Writes and queries use OpenRouter `BAAI/bge-m3` for dense embeddings and Pinecon
 
 ## Features
 - **Asynchronous PDF Processing**: Documents are processed in the background using **Redis Streams** and a dedicated worker, ensuring fast API responses.
-- **Hybrid Search (RRF)**: Combines **sparse keyword search** and **dense vector similarity search** using **Pinecone** (Reciprocal Rank Fusion) for superior retrieval accuracy, de-duplicating related sections from the same document.
+- **Hybrid Search (RRF)**: Combines **sparse keyword search** and **dense vector similarity search** using **Pinecone** (Reciprocal Rank Fusion) to pick the best passages of a document.
 - **Semantic Vector Search**: Stores embeddings in **Pinecone** (OpenRouter `bge-m3` dense + hosted sparse embeddings) for fast context retrieval.
 - **Hybrid Caching System**:
   - **Exact Cache**: Redis-based caching for identical questions with SHA-256 hashing, 1hr TTL.
-  - **Semantic Cache**: Pinecone-based caching for semantically similar questions using a similarity score threshold of 0.3.
+  - **Semantic Cache**: Pinecone-based caching for semantically similar questions using a similarity score threshold of 0.95 (`SEMANTIC_CACHE_MIN_SCORE`). Questions with different numbers never share an answer.
+  - Both caches are only used for the first question of a conversation, because a follow-up depends on what came before.
 - **Persistent Chat History**: Stores user-bot interactions in **MongoDB** using `motor` for asynchronous access, with 10-turn conversation context.
 - **Contextual Q&A**: Uses an OpenRouter chat model (configurable via `OPENROUTER_CHAT_MODEL`, default `deepseek/deepseek-chat`) to generate answers while maintaining conversation state across sessions.
-- **Resilient Sessions**: Recovers active document metadata from Redis if the application restarts.
+- **Streaming Answers**: `/ask/stream` sends the answer while the model writes it.
+- **Page References**: Answers list the passages they used, with page numbers. Documents processed before page numbers were stored have `page: null`.
+- **Active Document**: With an empty `document_id`, a question is about the document processed last (kept in Redis).
 - **Duplicate Document Detection**: SHA-256 fingerprinting prevents re-processing the same document.
 - **Per-Key Rate Limiting**: Redis-backed fixed-window rate limiting per `X-API-Key` (falls back to client IP) enforced directly in the API.
 
@@ -47,14 +50,14 @@ Writes and queries use OpenRouter `BAAI/bge-m3` for dense embeddings and Pinecon
 ### Run Locally
 1. **Clone the repository**
    ```bash
-   git clone https://github.com/yourname/docuquery-api.git
+   git clone https://github.com/bryankiansarmen/docuquery-api.git
    cd docuquery-api
    ```
 
 2. **Setup environment variables**
    ```bash
    cp .env.example .env
-   # Open .env and add your OPENROUTER_API_KEY and APP_API_KEY
+   # Open .env and fill in the OpenRouter, Pinecone, MongoDB and Redis values and APP_API_KEY
    ```
 
 3. **Install dependencies**
@@ -73,6 +76,12 @@ Writes and queries use OpenRouter `BAAI/bge-m3` for dense embeddings and Pinecon
    ```
    The API will be available at `http://localhost:8000`.
 
+6. **Start the worker** in a second terminal, or uploads stay queued
+   ```bash
+   python -m app.worker
+   ```
+   Alternatively, set `WORKER_IN_PROCESS=true` to run it inside the API.
+
 ### Admin Interface
 - **FastAPI Swagger Docs**: [http://localhost:8000/docs](http://localhost:8000/docs)
 
@@ -83,12 +92,28 @@ Writes and queries use OpenRouter `BAAI/bge-m3` for dense embeddings and Pinecon
 | POST   | `/upload`                       | Upload a PDF document (Async - returns 202 + job_id)  | Yes           |
 | GET    | `/upload/status/{job_id}`       | Check the processing status of a document             | Yes           |
 | POST   | `/ask`                          | Ask a question about the uploaded document            | Yes           |
+| POST   | `/ask/stream`                   | Ask a question and receive the answer as it is written | Yes          |
 | GET    | `/documents`                    | List all uploaded documents metadata                  | Yes           |
 | GET    | `/documents/{document_id}`      | Get specific document metadata                        | Yes           |
+| GET    | `/sessions?document_id=`        | List the conversations about a document               | Yes           |
+| GET    | `/sessions/{session_id}?document_id=` | Get the messages of a conversation              | Yes           |
+| GET    | `/health`                       | Check the Redis and MongoDB connections               | No            |
 
-All endpoints require the `X-API-Key` header with the value of your `APP_API_KEY`.
+All endpoints except `/health` require the `X-API-Key` header with the value of your `APP_API_KEY`.
 
-Rate limits are enforced per `X-API-Key` (falling back to client IP) with a fixed window: **10 req/min** for `/upload`, **30 req/min** for `/ask`, and **60 req/min** for `/upload/status/*` and `/documents`. Set `RATE_LIMIT_ENABLED=false` to disable.
+Rate limits are enforced per `X-API-Key` (falling back to client IP) with a fixed window: **10 req/min** for `/upload`, **30 req/min** each for `/ask` and `/ask/stream`, **240 req/min** for `/upload/status/*`, and **60 req/min** for each `/documents` and `/sessions` endpoint. The web app uses one key, so all its visitors share these limits. Set `RATE_LIMIT_ENABLED=false` to disable.
+
+### Streaming answers
+
+`/ask/stream` takes the same request as `/ask` and replies with server-sent events:
+
+| Event   | Data                                                                                  |
+|---------|---------------------------------------------------------------------------------------|
+| `delta` | `{"text": "..."}`, the next piece of the answer                                       |
+| `done`  | `answer`, `session_id`, `source_file`, `timestamp`, `cache_type` and `sources` (each with a `page` and an `excerpt`) |
+| `error` | `{"detail": "..."}`, when the answer could not be completed                           |
+
+The stream ends after `done` or `error`. An answer is only saved once it is complete, or cut short by `MAX_ANSWER_TOKENS`. A cut-short answer ends with a note and is not cached.
 
 > [!TIP]
 > Interactive API documentation (Swagger UI) is available at `http://localhost:8000/docs`.
@@ -101,11 +126,17 @@ Rate limits are enforced per `X-API-Key` (falling back to client IP) with a fixe
 | `OPENROUTER_CHAT_MODEL`| No      | Chat model for answer generation (default: `deepseek/deepseek-chat`)        |
 | `OPENROUTER_EMBEDDING_MODEL`| No | Embedding model (default: `baai/bge-m3`)                      |
 | `APP_API_KEY`         | **Yes**  | Secret key required for all endpoints (`X-API-Key` header)                  |
-| `APP_API_KEYS`        | No       | Optional JSON mapping `{"tenant_id": "api_key", ...}`. When set, the tenant is derived from the `X-API-Key` and self-declared `X-Tenant-Id` headers are rejected. Invalid JSON aborts startup |
+| `APP_API_KEYS`        | No       | Optional JSON mapping `{"tenant_id": "api_key", ...}`. When set, the tenant is derived from the `X-API-Key` and the `X-Tenant-Id` header is ignored. Invalid JSON aborts startup |
 | `CORS_ORIGINS`        | No       | Comma-separated browser origins allowed to call the API directly. Empty by default; the web app proxies server-side |
-| `MAX_UPLOAD_BYTES`    | No       | Maximum PDF upload size in bytes (default: 25MB)                            |
+| `MAX_UPLOAD_BYTES`    | No       | Maximum PDF upload size in bytes (default: `4194304`, 4 MB). The web app has its own limit of 4 MB |
+| `MAX_ANSWER_TOKENS`   | No       | Longest answer in tokens (default: `4000`). Includes reasoning tokens, so raise it for a reasoning model |
+| `MAX_CONTEXT_CHARS`   | No       | Characters of document text sent to the model per question (default: `40000`). Does not cover the chat history |
+| `ANSWER_DEADLINE_SECONDS` | No   | Longest time one answer may take (default: `120`)                           |
+| `SEMANTIC_CACHE_MIN_SCORE` | No  | Minimum similarity (0-1) for reusing the answer to a reworded question (default: `0.95`) |
+| `SEMANTIC_CACHE_TTL_SECONDS` | No | How long those answers are reused (default: `2592000`, 30 days)            |
 | `REDIS_HOST`          | No       | Hostname for Redis service (default: `redis` for Docker)                    |
 | `REDIS_PORT`          | No       | Port for Redis service (default: `6379`)                                    |
+| `REDIS_PASSWORD`      | No       | Password for Redis                                                          |
 | `RATE_LIMIT_ENABLED`   | No       | Per-key rate limiting (default: `true`)                                     |
 | `WORKER_MAX_ATTEMPTS` | No       | Worker retries per job before marking it failed (default: `3`)              |
 | `WORKER_CONCURRENCY`  | No       | Worker concurrency (default: `2`; use `1` on a 512 MB free instance)        |
@@ -147,6 +178,12 @@ Two worker layouts are supported:
 
 The `Dockerfile` exposes the app on port `8000`; set `PORT` and the environment variables in the Render dashboard. Keep `REDIS_*` and `PINECONE_*` identical across any processes you run; an environment group is the easiest way to prevent drift.
 
+When you deploy a new version:
+
+- Deploy the API and a separate worker together, and before the web app. To roll back, revert the web app first.
+- Any proxy in front of the API must not buffer `/ask/stream`, or answers arrive all at once. It must also accept requests slightly larger than `MAX_UPLOAD_BYTES`.
+- If the web app is public, set a spending limit in OpenRouter: every visitor uses your credit.
+
 ## Project Structure
 ```text
 docuquery-api/
@@ -160,24 +197,26 @@ docuquery-api/
 │   ├── models/
 │   │   └── schemas.py   # Pydantic models & JobStatus
 │   ├── routes/
-│   │   ├── ask.py       # /ask endpoint
+│   │   ├── ask.py       # /ask & /ask/stream endpoints
 │   │   ├── documents.py # /documents endpoints
 │   │   ├── sessions.py  # /sessions endpoints
 │   │   └── upload.py    # /upload & /upload/status endpoints
 │   ├── services/
+│   │   ├── answering.py # The steps from question to answer
 │   │   ├── cache.py     # Redis exact-match caching
 │   │   ├── chat.py      # MongoDB chat history
 │   │   ├── document.py  # Document metadata service (MongoDB)
 │   │   ├── llm.py       # Prompt building & OpenRouter answer generation
 │   │   ├── pdf.py       # PDF text extraction & chunking
 │   │   ├── pinecone_vector.py # Pinecone hybrid search & semantic cache
-│   │   ├── store.py     # In-memory document store
 │   │   └── stream.py    # Redis Stream job orchestration
 │   ├── dependencies.py  # Shared FastAPI dependencies (API key auth)
+│   ├── errors.py        # Shared storage error
 │   ├── main.py          # FastAPI entry point with lifespan
 │   ├── rate_limit.py    # Redis-backed per-key rate limiting
 │   └── worker.py        # Background PDF processing worker
 ├── tests/               # Unit & Integration test suite
+│   ├── clients/         # OpenRouter client tests
 │   ├── db/              # Database interaction tests
 │   ├── routes/          # API endpoint tests
 │   ├── services/        # Service logic tests
